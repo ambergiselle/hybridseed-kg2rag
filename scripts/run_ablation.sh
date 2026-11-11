@@ -1,21 +1,37 @@
 #!/usr/bin/env bash
-# Seed-retrieval ablation on BioASQ: dense vs. BM25 vs. hybrid (RRF).
-# Run from the repository root with the vLLM server already up on localhost:8000.
-#   bash scripts/run_ablation.sh            # all retrievers
-#   bash scripts/run_ablation.sh dense bm25 # a subset
+# Ablation Studies: {KG2RAG, plain RAG} x {dense, bm25, rrf}.
+
+# bash scripts/run_ablation.sh test kg              
+# bash scripts/run_ablation.sh test plain          
+
 set -euo pipefail
 
-export PYTHONHASHSEED=0   # keep the distractor pool identical across runs
-
+SPLIT=${1:?usage: run_ablation.sh dev|test kg|plain [retrievers...]}
+MODE=${2:?usage: run_ablation.sh dev|test kg|plain [retrievers...]}
+shift 2
 RETRIEVERS=("${@:-dense bm25 rrf}")
-DATA=../data/bioasq/factoid_subset_200.json
-KG=../data/bioasq/kgs/extract_subkgs
+
+case "$SPLIT" in
+  dev) DATA=../data/bioasq/dev_200.json;;
+  test) DATA=../data/bioasq/test_1400.json;;
+  *) echo "SPLIT must be dev or test"; exit 1;;
+
+esac
+case "$MODE" in
+  kg) EXTRA="";;
+  plain) EXTRA="--no_kg";;
+  *) echo "MODE must be kg or plain"; exit 1;;
+  esac
+
+KG=../data/bioasq/extract_subkgs
+DISTRACTORS=../data/bioasq/distractors_15.json
 
 cd "$(dirname "$0")/../code"
 for r in ${RETRIEVERS[@]}; do
-  out=../output/bioasq/ablation/bioasq200_${r}.json
-  echo "=== ${r} -> ${out}"
-  python kg_rag_distractor.py  --retriever "${r}" \
-      --data_path "${DATA}" --kg_dir "${KG}" --result_path "${out}"
-  python evaluate.py "${out}" "${DATA}" --top_k 10
+  out=../output/bioasq/thesis2/${SPLIT}_${MODE}_${r}.json
+  echo "=== ${SPLIT} / ${MODE} / ${r} -> ${out}"
+  python kg_rag_distractor.py --dataset bioasq --retriever "${r}" ${EXTRA} \
+    --data_path "${DATA}" --kg_dir "${KG}" --distractor_file "${DISTRACTORS}" \
+    --result_path "${out}"
+  python evaluate.py "${out}" "${DATA}" --top_k 10 | tee "${out%.json}.eval.txt"
 done
