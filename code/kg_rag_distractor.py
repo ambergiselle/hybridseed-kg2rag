@@ -44,6 +44,7 @@ from util.kg_post_processor import (
     GraphFilterPostProcessor,
     KGRetrievePostProcessor,
     NaivePostprocessor,
+    RerankPostProcessor,
 )
 from util.kg_response_synthesizer import get_response_synthesizer
 
@@ -191,7 +192,7 @@ def ordered_unique_doc_keys(nodes):
 
 
 def process_sample(args, sample, kg, reranker, passage_lookup, all_passage_ids):
-    question = get_question(sample)
+    question = get_question(args, sample)
     candidates = get_candidates(args, sample, passage_lookup, all_passage_ids)
     ents, doc_chunks, chunks_index, subkg = build_chunks(candidates, kg)
 
@@ -207,26 +208,33 @@ def process_sample(args, sample, kg, reranker, passage_lookup, all_passage_ids):
     )
     seed_doc_keys = ordered_unique_doc_keys(retriever.retrieve(question))
 
-    # Stages 2-4: KG expansion, KG filtering, generation (KG2RAG, unchanged)
     pp_dataset = "bioasq"
-    postprocessors = [
-        # Step 2: KG Expansion
-        KGRetrievePostProcessor(
-            dataset=pp_dataset, ents=ents, doc2kg=subkg, chunks_index=chunks_index
-        ),
-        # Step 3: KG Filtering
-        GraphFilterPostProcessor(
-            dataset=pp_dataset,
-            use_tpt=args.use_tpt,
-            topk=args.top_k,
-            ents=ents,
-            doc2kg=subkg,
-            chunks_index=chunks_index,
-            reranker=reranker,
-        ),
-        # Step 4: Naive postprocessor (just returns the top-k chunks)
-        NaivePostprocessor(dataset=pp_dataset),
-    ]
+    if args.no_kg:
+        # Plain RAG: rerank the seed chunks with the same reranker, no KG steps
+        postprocessors = [
+            RerankPostProcessor(reranker=reranker, topk=args.top_k),
+            NaivePostprocessor(dataset=pp_dataset),
+        ]
+    else:
+        # Stages 2-4: KG expansion, KG filtering, generation (KG2RAG, unchanged)
+        postprocessors = [
+            # Step 2: KG Expansion
+            KGRetrievePostProcessor(
+                dataset=pp_dataset, ents=ents, doc2kg=subkg, chunks_index=chunks_index
+            ),
+            # Step 3: KG Filtering
+            GraphFilterPostProcessor(
+                dataset=pp_dataset,
+                use_tpt=args.use_tpt,
+                topk=args.top_k,
+                ents=ents,
+                doc2kg=subkg,
+                chunks_index=chunks_index,
+                reranker=reranker,
+            ),
+            # Step 4: Naive postprocessor (just returns the top-k chunks)
+            NaivePostprocessor(dataset=pp_dataset),
+        ]
     # Step 5: Answer Generation with the LLM (served by vLLM)
     synthesizer = get_response_synthesizer(
         response_mode=ResponseMode.COMPACT, text_qa_template=PromptTemplate(QA_PROMPT)
@@ -280,6 +288,10 @@ def write_json(obj, path):
 
 
 def main(args):
+    logger.info(
+        "Mode: %s", "plain RAG + rerank (--no_kg)" if args.no_kg else "KG2RAG"
+    )
+
     # Step 1: Load Questions
     data = read_data(args.data_path)
 

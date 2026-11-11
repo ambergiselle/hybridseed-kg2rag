@@ -23,14 +23,18 @@ case "$MODE" in
   *) echo "MODE must be kg or plain"; exit 1;;
   esac
 
-KG=../data/bioasq/extract_subkgs
+KG=../data/bioasq/kgs/extract_subkgs
 DISTRACTORS=../data/bioasq/distractors_15.json
 
 cd "$(dirname "$0")/../code"
+
+# Loop over each retrievers (BM25, dense, rrf)
 for r in ${RETRIEVERS[@]}; do
   out=../output/bioasq/thesis2/${SPLIT}_${MODE}_${r}.json
+
   echo "=== ${SPLIT} / ${MODE} / ${r} -> ${out}"
-  python kg_rag_distractor.py --dataset bioasq --retriever "${r}" ${EXTRA} \
+             
+  python kg_rag_distractor.py --retriever "${r}" ${EXTRA} \
     --data_path "${DATA}" --kg_dir "${KG}" --distractor_file "${DISTRACTORS}" \
     --result_path "${out}"
   python evaluate.py "${out}" "${DATA}" --top_k 10 | tee "${out%.json}.eval.txt"

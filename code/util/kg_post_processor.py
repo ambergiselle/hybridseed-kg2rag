@@ -34,6 +34,33 @@ def ngram_overlap(span,sent,n=3):
     overlap = span_tokens.intersection(sent_tokens)
     return float((len(overlap)+0.01)/(len(span_tokens)+0.01))
 
+class RerankPostProcessor(BaseNodePostprocessor):
+    """Plain rerank (no KG): score (query, chunk text) with the reranker and keep the top-k.
+
+    Mirrors GraphFilterPostProcessor's no-KG fallback so the plain-RAG ablation
+    uses the same reranker scoring as KG2RAG.
+    """
+
+    reranker: FlagReranker = Field
+    topk: int = Field
+
+    @classmethod
+    def class_name(cls) -> str:
+        return "RerankPostProcessor"
+
+    def _postprocess_nodes(
+        self,
+        nodes: List[NodeWithScore],
+        query_bundle: Optional[QueryBundle] = None,
+    ) -> List[NodeWithScore]:
+        if len(nodes) == 0:
+            return nodes
+        scores = self.reranker.compute_score([(query_bundle.query_str, node.node.text) for node in nodes])
+        if not isinstance(scores, list):  # FlagReranker returns a float for a single pair
+            scores = [scores]
+        sorted_seqs = sorted(range(len(scores)), key=lambda x: scores[x], reverse=True)
+        return [nodes[sorted_seqs[i]] for i in range(min(self.topk, len(sorted_seqs)))]
+
 class NaivePostprocessor(BaseNodePostprocessor):
     """Naive Node Postprocessor."""
 
