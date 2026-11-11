@@ -203,6 +203,7 @@ def process_sample(args, sample, kg, reranker, passage_lookup, all_passage_ids):
         index,
         doc_chunks,
         top_k=args.top_k,
+        qid=sample["id"],
         alpha=args.alpha,
         rrf_k=args.rrf_k,
     )
