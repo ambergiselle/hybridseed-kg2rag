@@ -242,10 +242,16 @@ def main():
                 continue
             if not triplets:
                 empty += 1
+            # Reached only if every unit's LLM call succeeded: any exception in
+            # extract_passage skips the passage above, so it is re-extracted on
+            # resume. Write via temp file + rename so a kill mid-write cannot
+            # corrupt the doc file (which may hold other finished passages).
             existing = load_existing(a.out_dir, doc_key)
             existing[chunk_key] = triplets
-            with open(os.path.join(a.out_dir, f"{doc_key}.json"), "w") as f:
+            path = os.path.join(a.out_dir, f"{doc_key}.json")
+            with open(path + ".tmp", "w") as f:
                 json.dump(existing, f)
+            os.replace(path + ".tmp", path)
             done += 1
 
     print(f"Extracted {done}, no triplets {empty}, failed {failed}, LLM calls {calls}")
