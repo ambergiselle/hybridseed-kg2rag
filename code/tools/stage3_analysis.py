@@ -311,4 +311,84 @@ row("Answer string in any gold triplet (200 q)", lambda x: f"{mean(x['ans_trip']
 row("Answer string in triplets of an answer-bearing doc (145 q)", lambda x: f"{mean(x['ans_ab']):.1%}")
 row("Answer string in gold passage text (upper bound, 200 q)", lambda x: f"{mean(x['ans_text']):.1%}")
 P("")
+
+# ---------------------------------------------------------------- 7. fuse_rerank (dev experiment)
+FUSE = [("plain", "dev_plain_fuse_rerank.json"), ("kg64es", "dev_kg_fuse_rerank_entsib.json")]
+if all(os.path.exists(f"{T}/{f}") for _, f in FUSE):
+    for m, f in FUSE:
+        pred = json.load(open(f"{T}/{f}"))
+        rows = {}
+        for qid in QIDS:
+            q = gold[qid]
+            ents, just = E.parse_response(pred["answer"][qid])
+            s, l, mrr = E.factoid_scores(ents, q["exact_answer"])
+            ideal = E.ideal_answer_text(q.get("ideal_answer"))
+            r2 = E.SCORER.score(ideal, just)["rouge2"].fmeasure if (just and ideal) else None
+            gd = E.answer_bearing_docs(q)
+            sd = pred["seed_docs"][qid]
+            rows[qid] = dict(s=s, l=l, mrr=mrr, r2=r2, seeds=sd,
+                             hit=E.hit_rate_at_k(sd, gd, 10) if gd else None,
+                             smrr=E.retrieval_mrr(sd, gd) if gd else None,
+                             sp=frozenset(map(tuple, pred["sp"][qid])))
+        S[(m, "fuse_rerank")] = rows
+    assert all(S[("plain", "fuse_rerank")][q]["seeds"] == S[("kg64es", "fuse_rerank")][q]["seeds"] for q in QIDS)
+    FR = RETR + ["fuse_rerank"]
+    P("## 7. fuse_rerank seed retriever (dev experiment)\n")
+    P("fuse_rerank seeds are the dense top-10 ∪ BM25 top-10, re-scored by bge-reranker-large and cut to the top 10 "
+      "(scores sigmoid-normalised). It was run in two modes only: Plain RAG and KG-64 entity+siblings.\n")
+    P("| Mode | Retriever | SAcc | LAcc | MRR | ROUGE-2 F1 (n) | Hit@10 | Seed MRR | Gold chunks in final context |")
+    P("|---|---|---|---|---|---|---|---|---|")
+    for m, _ in FUSE:
+        for r in FR:
+            rows = S[(m, r)].values()
+            r2 = [x["r2"] for x in rows if x["r2"] is not None]
+            hit = [x["hit"] for x in rows if x["hit"] is not None]
+            smrr = [x["smrr"] for x in rows if x["smrr"] is not None]
+            g = [sum(not d.startswith("ragmini_") for d, _ in x["sp"]) for x in rows]
+            n = [len(x["sp"]) for x in rows]
+            P(f"| {MNAME[m]} | {r} | {mean([x['s'] for x in rows]):.3f} | {mean([x['l'] for x in rows]):.3f} | "
+              f"{mean([x['mrr'] for x in rows]):.3f} | {mean(r2):.3f} ({len(r2)}) | {mean(hit):.3f} | {mean(smrr):.3f} | "
+              f"{mean(g):.2f} ({sum(g) / max(sum(n), 1):.0%}) |")
+    P("")
+    ftests = []
+    for m, _ in FUSE:
+        for base in ("dense", "rrf"):
+            for key, lab in [("s", "SAcc"), ("l", "LAcc")]:
+                a, b = (m, "fuse_rerank"), (m, base)
+                both, ao, bo, bw, p = mcnemar(a, b, key)
+                d = mean([S[a][q][key] for q in QIDS]) - mean([S[b][q][key] for q in QIDS])
+                ftests.append(dict(fam=f"fuse_rerank vs {base}", ctx=MNAME[m], lab=lab, both=both, ao=ao, bo=bo, bw=bw, p=p, d=d))
+    for fam, allp in [("holm8", [x["p"] for x in ftests]), ("holm76", [x["p"] for x in res] + [x["p"] for x in ftests])]:
+        k = len(allp); order = sorted(range(k), key=lambda i: allp[i]); run = 0.0; adj = [0.0] * k
+        for rank, i in enumerate(order):
+            run = max(run, min(1.0, (k - rank) * allp[i])); adj[i] = run
+        for x, h in zip(ftests, adj[-len(ftests):]):
+            x[fam] = h
+    P(f"McNemar exact tests, A = fuse_rerank. Holm is given over these {len(ftests)} pre-declared tests, and over all "
+      f"{len(res) + len(ftests)} tests (the {len(res)} of section 2 plus these).\n")
+    P("| Comparison | Within | Metric | Both right | A only | B only | Both wrong | Δ (A−B) | p (exact) | p (Holm, 8) | p (Holm, all) |")
+    P("|---|---|---|---|---|---|---|---|---|---|---|")
+    for x in ftests:
+        star = " *" if x["p"] < 0.05 else ""
+        P(f"| {x['fam']} | {x['ctx']} | {x['lab']} | {x['both']} | {x['ao']} | {x['bo']} | {x['bw']} | "
+          f"{x['d']*100:+.1f} | {x['p']:.3f}{star} | {x['holm8']:.3f} | {x['holm76']:.3f} |")
+    P("")
+    P("| Mode | ctx fuse_rerank = dense | ctx fuse_rerank = rrf | ctx fuse_rerank = bm25 |")
+    P("|---|---|---|---|")
+    for m, _ in FUSE:
+        eqr = lambda b: mean([S[(m, "fuse_rerank")][q]["sp"] == S[(m, b)][q]["sp"] for q in QIDS])
+        P(f"| {MNAME[m]} | {eqr('dense'):.2f} | {eqr('rrf'):.2f} | {eqr('bm25'):.2f} |")
+    P("")
+    # pre-declared rule: higher dev SAcc in KG-64 entity+siblings; tie -> LAcc; tie -> keep rrf
+    sa = {r: mean([S[("kg64es", r)][q]["s"] for q in QIDS]) for r in ("rrf", "fuse_rerank")}
+    la = {r: mean([S[("kg64es", r)][q]["l"] for q in QIDS]) for r in ("rrf", "fuse_rerank")}
+    if sa["fuse_rerank"] != sa["rrf"]:
+        win, why = max(sa, key=sa.get), "SAcc"
+    elif la["fuse_rerank"] != la["rrf"]:
+        win, why = max(la, key=la.get), "LAcc (SAcc tied)"
+    else:
+        win, why = "rrf", "tie on SAcc and LAcc, so rrf is kept"
+    P(f"**Pre-declared rule** (higher dev SAcc in KG-64 entity+siblings; tie → LAcc; tie → keep rrf): "
+      f"rrf {sa['rrf']:.3f} / {la['rrf']:.3f}, fuse_rerank {sa['fuse_rerank']:.3f} / {la['fuse_rerank']:.3f} (SAcc / LAcc). "
+      f"Winner: **{win}**, decided by {why}.\n")
 print("\n".join(out))

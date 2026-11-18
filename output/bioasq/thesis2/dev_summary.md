@@ -1,4 +1,4 @@
-# BioASQ dev (200 questions): plain RAG vs KG2RAG, KG-64 vs KG-sent, title vs entity+siblings expansion
+# BioASQ dev (200 questions): plain RAG vs KG2RAG, KG-64 vs KG-sent, title vs entity+siblings expansion, fuse_rerank seeds
 
 ## Summary
 
@@ -17,6 +17,8 @@
 
 Their Holm-adjusted p-values are 0.797 and above. Each comparison has only 3–21 discordant questions, so dev can't resolve differences under about 5 points. The direction (KG-64 entity+siblings ≥ title, and ≥ plain for RRF) is worth confirming on the test set, but on dev it is not established.
 
+**fuse_rerank does not replace RRF (pre-declared rule).** fuse_rerank re-scores the union of the dense and BM25 top-10 with bge-reranker-large and keeps the top 10 (section 7). It has the best seed MRR of all retrievers (0.791 vs 0.772 dense, 0.770 RRF; Hit@10 0.972, same as dense). The rule was fixed before the runs: higher dev SAcc in KG-64 entity+siblings; tie → LAcc; tie → keep RRF. There, RRF has SAcc 0.500 against fuse_rerank's 0.475 (−2.5: 4 vs 9 discordant, p = 0.267), so **RRF stays**. fuse_rerank has the best LAcc of all 17 dev runs (0.620, +2.5 over RRF: 10 vs 5, p = 0.302). In plain RAG it sits between dense and RRF (SAcc 0.480, LAcc 0.585). None of the 8 fuse_rerank tests is near significance (all Holm-adjusted p = 1.000).
+
 **Ceiling (unchanged).** For 55 of the 200 dev questions, no gold snippet contains an exact-answer string. Every run scores 0–2% SAcc on them, which caps reachable SAcc on dev at about 73%.
 
 ## Setup and provenance
@@ -32,12 +34,13 @@ Their Holm-adjusted p-values are 0.797 and above. Each comparison has only 3–2
   - `dev_kg_{r}_sent`: KG-sent, title, 2026-11-18
   - `dev_kg_{r}_entsib`: KG-64, entity+siblings, 2026-11-18
   - `dev_kg_{r}_sent_entsib`: KG-sent, entity+siblings, 2026-11-18
+  - `dev_plain_fuse_rerank`, `dev_kg_fuse_rerank_entsib`: fuse_rerank seeds (commits `7a2e441`, `766c5a0`), plain and KG-64 entity+siblings, 2026-11-18
 
-  Seed lists are identical across all five modes for every retriever (200/200).
-- Reranker batch size: plain and KG-64 title used 128 (the FlagReranker default). All KG-sent runs and all entity+siblings runs used 8, with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, because 128 and 32 ran out of GPU memory next to vLLM on the KG-sent candidates. The batch-4 fallback was never needed. Batch 32 vs 128 gave a max absolute score difference of 1.05e-5 and identical rankings (3 dev questions × 160 pairs). Logs: `output/logs/dev_kg_sent_batchsizes.txt`, `output/logs/dev_kg_entsib_batchsizes.txt`.
-- None of the 15 runs logged "Sample … failed", and all 3,000 answers are non-empty.
+  Seed lists are identical across all five modes for every retriever (200/200), and across both fuse_rerank runs.
+- Reranker batch size: plain and KG-64 title used 128 (the FlagReranker default). All KG-sent runs and all entity+siblings runs used 8, with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, because 128 and 32 ran out of GPU memory next to vLLM on the KG-sent candidates. The batch-4 fallback was never needed. Batch 32 vs 128 gave a max absolute score difference of 1.05e-5 and identical rankings (3 dev questions × 160 pairs). The two fuse_rerank runs also used 8 with expandable segments. Logs: `output/logs/dev_kg_sent_batchsizes.txt`, `output/logs/dev_kg_entsib_batchsizes.txt`, `output/logs/dev_fuse_batchsizes.txt`.
+- None of the 17 runs logged "Sample … failed", and all 3,400 answers are non-empty.
 - Generator: Llama-3.1-8B-Instruct (vLLM). Metrics are from `code/evaluate.py` with `--top_k 10`; the per-question recomputation matches every `.eval.txt`.
-- Reproduce: sections 1–5 with `python tools/stage3_analysis.py`, section 6 with `python tools/expansion_stats.py` (both run from `code/`, read-only, no LLM).
+- Reproduce: sections 1–5 and 7 with `python tools/stage3_analysis.py`, section 6 with `python tools/expansion_stats.py`, the section 7 seed and score-scale checks with `python tools/fuse_stage1.py <dir>` then `python tools/fuse_attr.py <dir>` (all run from `code/`, read-only, no LLM).
 
 ## 1. All 15 dev runs
 
@@ -291,6 +294,45 @@ GraphFilter raw-string links vs normalised links, over the entity+siblings candi
 
 The second table compares how `GraphFilterPostProcessor` links chunks with a normalised version. The filter links chunks through exact stripped strings. With normalisation only (no stop-entity or hub filtering), about 20–24% more chunk pairs would be linked. These are direct pair links; the filter groups chunks into connected components, so some missed pairs may still connect indirectly. The filter was left unchanged.
 
+
+## 7. fuse_rerank seed retriever (dev experiment)
+
+fuse_rerank seeds are the dense top-10 ∪ BM25 top-10, re-scored by bge-reranker-large and cut to the top 10 (scores sigmoid-normalised). It was run in two modes only: Plain RAG and KG-64 entity+siblings.
+
+| Mode | Retriever | SAcc | LAcc | MRR | ROUGE-2 F1 (n) | Hit@10 | Seed MRR | Gold chunks in final context |
+|---|---|---|---|---|---|---|---|---|
+| Plain RAG | dense | 0.490 | 0.595 | 0.531 | 0.255 (170) | 0.972 | 0.772 | 6.67 (67%) |
+| Plain RAG | bm25 | 0.460 | 0.555 | 0.498 | 0.230 (179) | 0.897 | 0.670 | 4.98 (50%) |
+| Plain RAG | rrf | 0.475 | 0.570 | 0.509 | 0.241 (173) | 0.959 | 0.770 | 6.05 (61%) |
+| Plain RAG | fuse_rerank | 0.480 | 0.585 | 0.519 | 0.243 (167) | 0.972 | 0.791 | 6.62 (66%) |
+| KG2RAG, KG-64, entity+siblings | dense | 0.490 | 0.605 | 0.530 | 0.253 (165) | 0.972 | 0.772 | 6.46 (66%) |
+| KG2RAG, KG-64, entity+siblings | bm25 | 0.455 | 0.560 | 0.495 | 0.249 (176) | 0.897 | 0.670 | 5.76 (59%) |
+| KG2RAG, KG-64, entity+siblings | rrf | 0.500 | 0.595 | 0.536 | 0.249 (176) | 0.959 | 0.770 | 6.26 (64%) |
+| KG2RAG, KG-64, entity+siblings | fuse_rerank | 0.475 | 0.620 | 0.528 | 0.241 (163) | 0.972 | 0.791 | 6.43 (66%) |
+
+McNemar exact tests, A = fuse_rerank. Holm is given over these 8 pre-declared tests, and over all 76 tests (the 68 of section 2 plus these).
+
+| Comparison | Within | Metric | Both right | A only | B only | Both wrong | Δ (A−B) | p (exact) | p (Holm, 8) | p (Holm, all) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| fuse_rerank vs dense | Plain RAG | SAcc | 94 | 2 | 4 | 100 | -1.0 | 0.688 | 1.000 | 1.000 |
+| fuse_rerank vs dense | Plain RAG | LAcc | 115 | 2 | 4 | 79 | -1.0 | 0.688 | 1.000 | 1.000 |
+| fuse_rerank vs rrf | Plain RAG | SAcc | 92 | 4 | 3 | 101 | +0.5 | 1.000 | 1.000 | 1.000 |
+| fuse_rerank vs rrf | Plain RAG | LAcc | 111 | 6 | 3 | 80 | +1.5 | 0.508 | 1.000 | 1.000 |
+| fuse_rerank vs dense | KG2RAG, KG-64, entity+siblings | SAcc | 90 | 5 | 8 | 97 | -1.5 | 0.581 | 1.000 | 1.000 |
+| fuse_rerank vs dense | KG2RAG, KG-64, entity+siblings | LAcc | 115 | 9 | 6 | 70 | +1.5 | 0.607 | 1.000 | 1.000 |
+| fuse_rerank vs rrf | KG2RAG, KG-64, entity+siblings | SAcc | 91 | 4 | 9 | 96 | -2.5 | 0.267 | 1.000 | 1.000 |
+| fuse_rerank vs rrf | KG2RAG, KG-64, entity+siblings | LAcc | 114 | 10 | 5 | 71 | +2.5 | 0.302 | 1.000 | 1.000 |
+
+| Mode | ctx fuse_rerank = dense | ctx fuse_rerank = rrf | ctx fuse_rerank = bm25 |
+|---|---|---|---|
+| Plain RAG | 0.15 | 0.03 | 0.01 |
+| KG2RAG, KG-64, entity+siblings | 0.20 | 0.12 | 0.04 |
+
+**Pre-declared rule** (higher dev SAcc in KG-64 entity+siblings; tie → LAcc; tie → keep rrf): rrf 0.500 / 0.595, fuse_rerank 0.475 / 0.620 (SAcc / LAcc). Winner: **rrf**, decided by SAcc.
+
+**Seed level and score scale (no LLM, `tools/fuse_stage1.py`, `tools/fuse_attr.py`).** The union holds 14.4 chunks on average (10–19). Compared with dense alone, fuse_rerank has a gold seed chunk dense lacks for 65 of 200 questions and an answer-bearing seed doc dense lacks for 31 of 145, but Hit@10 changes for only 2 questions (1 rescued, 1 lost), so it mostly swaps gold chunks. Gold seed chunks per question: dense 6.67, BM25 4.98, RRF 6.05, fuse_rerank 6.62.
+
+Seed scores matter only in KG mode: expansion averages them to pick "highly related" docs and score added chunks, and GraphFilter uses them as edge weights in a maximum spanning tree that also contains fixed 0.0-weight query co-occurrence edges. Raw reranker logits are negative for 59% of fuse_rerank seeds, which every other retriever's scores never are. With raw logits instead of sigmoid, the final KG-64 entity+siblings context differed for 10 of 200 questions: 4 from the sign (query edges beating negative weights) and 6 from sigmoid's nonlinearity in the averaging; 1 question's sibling set also differed. (Re-running from the committed tools, which recover logits from the sigmoid scores, reproduces these counts; one of the 6 then comes out identical at float precision.) The runs use sigmoid scores (FlagReranker `normalize=True`, commit `766c5a0`), which leave the seed order unchanged (200/200).
 
 ### Notes on section 5
 
