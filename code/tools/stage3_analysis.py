@@ -1,4 +1,4 @@
-"""Stage 3 dev analysis: run table, McNemar exact tests, oracle, seed diagnosis, KG stats.
+"""Dev analysis: run table, McNemar exact tests, oracle, seed diagnosis, KG stats.
 
 Read-only, no LLM. Prints Markdown. Run from code/:
     python tools/stage3_analysis.py > /path/to/out.md
@@ -17,9 +17,13 @@ T = "../output/bioasq/thesis2"
 D = "../data/bioasq"
 RETR = ["dense", "bm25", "rrf"]
 MODES = [("plain", "Plain RAG", "dev_plain_{}.json"),
-         ("kg64", "KG2RAG, 64-cap KG", "dev_kg_{}.json"),
-         ("kgsent", "KG2RAG, per-sentence KG", "dev_kg_{}_sent.json")]
+         ("kg64", "KG2RAG, KG-64, title expansion", "dev_kg_{}.json"),
+         ("kgsent", "KG2RAG, KG-sent, title expansion", "dev_kg_{}_sent.json"),
+         ("kg64es", "KG2RAG, KG-64, entity+siblings", "dev_kg_{}_entsib.json"),
+         ("kgsentes", "KG2RAG, KG-sent, entity+siblings", "dev_kg_{}_sent_entsib.json")]
 MNAME = {m: n for m, n, _ in MODES}
+SHORT = {"plain": "Plain", "kg64": "KG-64 title", "kgsent": "KG-sent title",
+         "kg64es": "KG-64 ent+sib", "kgsentes": "KG-sent ent+sib"}
 
 dev = json.load(open(f"{D}/dev_200.json"))
 gold = {str(q["id"]): q for q in dev}
@@ -56,7 +60,7 @@ out = []
 P = out.append
 
 # ---------------------------------------------------------------- 1. table
-P("## 1. All nine dev runs\n")
+P(f"## 1. All {len(MODES) * len(RETR)} dev runs\n")
 P("Answer metrics are over 200 questions. ROUGE-2 F1 is averaged over the answers that contain a justification (n). "
   "Hit@10 and seed MRR are over the 145 questions that have an answer-bearing gold document.\n")
 P("| Mode | Retriever | SAcc | LAcc | MRR | ROUGE-2 F1 (n) | Hit@10 | Seed MRR |")
@@ -85,12 +89,12 @@ for m, _, _ in MODES:
     tests.append(("RRF vs dense", MNAME[m], (m, "rrf"), (m, "dense")))
 for m, _, _ in MODES:
     tests.append(("BM25 vs dense", MNAME[m], (m, "bm25"), (m, "dense")))
-for r in RETR:
-    tests.append(("KG-64 vs plain", r, ("kg64", r), ("plain", r)))
-for r in RETR:
-    tests.append(("KG-sent vs plain", r, ("kgsent", r), ("plain", r)))
-for r in RETR:
-    tests.append(("KG-sent vs KG-64", r, ("kgsent", r), ("kg64", r)))
+CROSS = [("kg64", "plain"), ("kgsent", "plain"), ("kgsent", "kg64"),
+         ("kg64es", "plain"), ("kgsentes", "plain"),
+         ("kg64es", "kg64"), ("kgsentes", "kgsent"), ("kgsentes", "kg64es")]
+for a_, b_ in CROSS:
+    for r in RETR:
+        tests.append((f"{SHORT[a_]} vs {SHORT[b_]}", r, (a_, r), (b_, r)))
 
 res = []
 for fam, ctx, a, b in tests:
@@ -133,7 +137,7 @@ P("")
 
 # ---------------------------------------------------------------- 4. Seed diagnosis
 P("## 4. Seed diagnosis\n")
-P("Seeds are the same in all three modes for each retriever (checked: 200/200 identical seed lists), so these are "
+P(f"Seeds are the same in all {len(MODES)} modes for each retriever (checked: 200/200 identical seed lists), so these are "
   "retriever properties. Here a gold document is an answer-bearing BioASQ document, defined as in `evaluate.py`. "
   "145 of the 200 questions have one.\n")
 seeds = {r: {q: S[("plain", r)][q]["seeds"][:10] for q in QIDS} for r in RETR}
@@ -150,11 +154,9 @@ P(f"- **Union Hit@10 (dense top-10 ∪ bm25 top-10): {len(union)}/145 = {len(uni
 P(f"- Questions where only BM25 gets a gold document into the top 10: **{len(only_b)}**. Where only dense does: {len(only_d)}. "
   f"Neither: {145-len(union)}.")
 if only_b:
-    P("  On the BM25-only questions, answer correctness (SAcc / LAcc) was:")
-    for m, name, _ in MODES:
-        P(f"  - {name}: dense {sum(S[(m,'dense')][q]['s'] for q in only_b)}/{len(only_b)} / "
-          f"{sum(S[(m,'dense')][q]['l'] for q in only_b)}/{len(only_b)}, bm25 "
-          f"{sum(S[(m,'bm25')][q]['s'] for q in only_b)}/{len(only_b)} / {sum(S[(m,'bm25')][q]['l'] for q in only_b)}/{len(only_b)}")
+    cells = ", ".join(f"{SHORT[m]} {sum(S[(m, 'bm25')][q]['s'] for q in only_b)}/{sum(S[(m, 'bm25')][q]['l'] for q in only_b)}"
+                      for m, _, _ in MODES)
+    P(f"  On these {len(only_b)} BM25-only question(s), the BM25 runs got (SAcc/LAcc correct counts): {cells}.")
 P("")
 P("**Gold seeds per question and answer correctness.** The count is the number of answer-bearing documents among the "
   "(up to 10) seed documents. Each cell is SAcc / LAcc for the questions in that bin.\n")
@@ -164,8 +166,8 @@ def binof(x):
     return "4+" if x >= 4 else str(x)
 for r in RETR:
     P(f"*{r}*\n")
-    P("| Gold seeds | n | Plain | KG-64 | KG-sent |")
-    P("|---|---|---|---|---|")
+    P("| Gold seeds | n | " + " | ".join(SHORT[m] for m, _, _ in MODES) + " |")
+    P("|---|---|" + "---|" * len(MODES))
     for bn in bins:
         qs = [q for q in QIDS if binof(S[("plain", r)][q]["ngold"]) == bn]
         if not qs: continue
@@ -176,16 +178,29 @@ for r in RETR:
 
 # How much do the modes actually change the generator's context?
 P("**Does the KG change the context the LLM sees?** The table gives the share of the 200 questions whose final "
-  "supporting-chunk set is identical between two modes, and whose answer text is identical.\n")
-P("| Retriever | ctx plain = KG-64 | ctx plain = KG-sent | ctx KG-64 = KG-sent | answer KG-64 = KG-sent |")
-P("|---|---|---|---|---|")
+  "supporting-chunk set is identical between two modes.\n")
+PAIRS = [("plain", "kg64"), ("plain", "kgsent"), ("kg64", "kgsent"),
+         ("plain", "kg64es"), ("plain", "kgsentes"), ("kg64", "kg64es"), ("kgsent", "kgsentes")]
+P("| Retriever | " + " | ".join(f"ctx {SHORT[a]} = {SHORT[b]}" for a, b in PAIRS) + " |")
+P("|---|" + "---|" * len(PAIRS))
 for r in RETR:
     eq = lambda a, b, k: mean([S[(a, r)][q][k] == S[(b, r)][q][k] for q in QIDS])
-    P(f"| {r} | {eq('plain','kg64','sp'):.2f} | {eq('plain','kgsent','sp'):.2f} | {eq('kg64','kgsent','sp'):.2f} | "
-      f"{eq('kg64','kgsent','ans'):.2f} |")
+    P(f"| {r} | " + " | ".join(f"{eq(a, b, 'sp'):.2f}" for a, b in PAIRS) + " |")
 sizes = {m: mean([len(S[(m, 'dense')][q]['sp']) for q in QIDS]) for m, _, _ in MODES}
-P(f"\nMean supporting chunks per question (dense): plain {sizes['plain']:.2f}, KG-64 {sizes['kg64']:.2f}, "
-  f"KG-sent {sizes['kgsent']:.2f}.\n")
+P("\nMean supporting chunks per question (dense): " + ", ".join(f"{SHORT[m]} {sizes[m]:.2f}" for m, _, _ in MODES) + ".\n")
+
+P("**Gold chunks in the final context.** This is the mean number of BioASQ gold snippet chunks among the supporting "
+  "chunks passed to the LLM, and their share of that context.\n")
+P("| Retriever | " + " | ".join(SHORT[m] for m, _, _ in MODES) + " |")
+P("|---|" + "---|" * len(MODES))
+for r in RETR:
+    cells = []
+    for m, _, _ in MODES:
+        g = [sum(not d.startswith("ragmini_") for d, _ in S[(m, r)][q]["sp"]) for q in QIDS]
+        n = [len(S[(m, r)][q]["sp"]) for q in QIDS]
+        cells.append(f"{mean(g):.2f} ({sum(g) / max(sum(n), 1):.0%})")
+    P(f"| {r} | " + " | ".join(cells) + " |")
+P("")
 
 # ---------------------------------------------------------------- 5. KG stats
 P("## 5. KG statistics over the dev pools\n")
