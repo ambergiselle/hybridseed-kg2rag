@@ -9,6 +9,8 @@
 #   TAG     suffix for output names       (default empty)
 #   RERANK_BS  reranker batch size        (default 128)
 #   EXPANSION  KG expansion title|entity|entity+siblings (default title)
+#   DISTRACTORS  distractor file; a bare file name is looked up in ../data/bioasq/
+#                (default ../data/bioasq/distractors_15.json)
 # e.g. KG_DIR=../data/bioasq/kgs/extract_subkgs_sent TAG=_sent \
 #        bash scripts/run_ablation.sh dev kg dense   -> dev_kg_dense_sent.json
 
@@ -35,7 +37,8 @@ KG=${KG_DIR:-../data/bioasq/kgs/extract_subkgs}
 TAG=${TAG:-}
 RERANK_BS=${RERANK_BS:-128}
 EXPANSION=${EXPANSION:-title}
-DISTRACTORS=../data/bioasq/distractors_15.json
+DISTRACTORS=${DISTRACTORS:-../data/bioasq/distractors_15.json}
+[[ "${DISTRACTORS}" == */* ]] || DISTRACTORS=../data/bioasq/${DISTRACTORS}
 
 cd "$(dirname "$0")/../code"
 
@@ -43,7 +46,7 @@ cd "$(dirname "$0")/../code"
 for r in ${RETRIEVERS[@]}; do
   out=../output/bioasq/thesis2/${SPLIT}_${MODE}_${r}${TAG}.json
 
-  echo "=== ${SPLIT} / ${MODE} / ${r} (kg=${KG}, expansion=${EXPANSION}, rerank_bs=${RERANK_BS}) -> ${out}"
+  echo "=== ${SPLIT} / ${MODE} / ${r} (kg=${KG}, expansion=${EXPANSION}, rerank_bs=${RERANK_BS}, distractors=${DISTRACTORS}) -> ${out}"
   if [[ -e "${out}" ]]; then
     echo "refusing to overwrite existing ${out}; set a different TAG" >&2
     exit 1
