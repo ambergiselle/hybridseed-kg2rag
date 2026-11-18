@@ -125,6 +125,10 @@ class KGRetrievePostProcessor(BaseNodePostprocessor):
     ents: Set[str] = Field
     doc2kg: Dict[str,Dict[str,List[List[str]]]] = Field
     chunks_index: Dict[str,Dict[str,str]] = Field
+    # "title": original KG2RAG (triplet h/t must equal a doc key, as in HotpotQA titles).
+    # "entity": link chunks that share a normalised triplet entity (see entity_expand).
+    expansion: str = Field(default="title")
+    hub_frac: float = Field(default=0.3)
 
     @classmethod
     def class_name(cls) -> str:
@@ -136,6 +140,10 @@ class KGRetrievePostProcessor(BaseNodePostprocessor):
         query_bundle: Optional[QueryBundle] = None,
     ) -> List[NodeWithScore]:
         """Postprocess nodes"""
+        if self.expansion == "entity":
+            return entity_expand(self, nodes)
+        if self.expansion != "title":
+            raise ValueError(f"unknown expansion mode: {self.expansion}")
         top_k = len(nodes)
 
         retrieved_ids = set()
@@ -279,6 +287,80 @@ class KGRetrievePostProcessor(BaseNodePostprocessor):
 
         nodes = nodes+added_nodes
         return nodes
+
+STOP_ENTITIES = frozenset([
+    "we", "our", "us", "this", "these", "that", "it", "they", "however", "whether",
+    "patients", "study", "results", "authors", "data",
+])
+
+
+def normalize_entity(ent):
+    """Lowercase, collapse whitespace, strip surrounding punctuation."""
+    ent = re.sub(r"\s+", " ", ent.lower())
+    return ent.strip(string.punctuation + " ")
+
+
+def build_entity_index(doc2kg, chunks_index, hub_frac=0.3):
+    """Per-pool entity -> set of chunk ids ('doc##chunk') from each chunk's own triplets.
+    Drops empty/stop entities and hubs that occur in more than hub_frac of the pool's chunks.
+    Returns (ent2chunks, chunk2ents)."""
+    ent2chunks = {}
+    for doc_key, chunks in doc2kg.items():
+        for chunk_key, triplets in chunks.items():
+            cid = f"{doc_key}##{chunk_key}"
+            for h, _, t in triplets:
+                for e in (normalize_entity(h), normalize_entity(t)):
+                    if e and e not in STOP_ENTITIES:
+                        ent2chunks.setdefault(e, set()).add(cid)
+    n_chunks = sum(len(c) for c in chunks_index.values())
+    limit = hub_frac * n_chunks
+    ent2chunks = {e: cs for e, cs in ent2chunks.items() if len(cs) <= limit}
+    chunk2ents = {}
+    for e, cs in ent2chunks.items():
+        for cid in cs:
+            chunk2ents.setdefault(cid, set()).add(e)
+    return ent2chunks, chunk2ents
+
+
+def entity_expand(self, nodes):
+    """Entity-mode KG expansion (BioASQ): 1 hop from the seed chunks' entities.
+
+    Every (non-stop, non-hub) entity of a seed chunk's triplets collects that seed's
+    score (ent_count / ent_score, as in the original). Each pool chunk that shares such
+    an entity and is not already retrieved is added with the original rule
+    (ent_score + avg_seed_score) / (ent_count + 1); a chunk reached through several
+    entities keeps its highest score. Added nodes are appended sorted by score, as in
+    the original, and passed on unchanged to GraphFilterPostProcessor."""
+    if self.dataset not in ("hotpotqa", "bioasq"):
+        raise ValueError("entity expansion supports 'doc##chunk' node ids only")
+    ent2chunks, chunk2ents = build_entity_index(self.doc2kg, self.chunks_index, self.hub_frac)
+    retrieved_ids = {n.node.id_ for n in nodes}
+    avg_score = float(sum(n.score for n in nodes) / len(nodes)) if nodes else 0.0
+
+    ent_count, ent_score = {}, {}
+    for node in nodes:
+        for e in chunk2ents.get(node.node.id_, ()):
+            ent_count[e] = ent_count.get(e, 0) + 1
+            ent_score[e] = ent_score.get(e, 0.0) + node.score
+
+    textid2score = {}
+    for e in ent_count:
+        score = (ent_score[e] + avg_score) / (ent_count[e] + 1)
+        for cid in ent2chunks[e]:
+            if cid in retrieved_ids:
+                continue
+            if score > textid2score.get(cid, float("-inf")):
+                textid2score[cid] = score
+
+    added_nodes = []
+    for cid, score in textid2score.items():
+        doc_key, chunk_key = cid.split("##")
+        text = self.chunks_index.get(doc_key, {}).get(chunk_key)
+        if text is not None:
+            added_nodes.append(NodeWithScore(node=TextNode(id_=cid, text=text), score=score))
+    added_nodes = sorted(added_nodes, key=lambda x: (-x.score, x.node.id_))
+    return nodes + added_nodes
+
 
 class GraphFilterPostProcessor(BaseNodePostprocessor):
 

@@ -221,7 +221,11 @@ def process_sample(args, sample, kg, reranker, passage_lookup, all_passage_ids):
         postprocessors = [
             # Step 2: KG Expansion
             KGRetrievePostProcessor(
-                dataset=pp_dataset, ents=ents, doc2kg=subkg, chunks_index=chunks_index
+                dataset=pp_dataset,
+                ents=ents,
+                doc2kg=subkg,
+                chunks_index=chunks_index,
+                expansion=args.expansion,
             ),
             # Step 3: KG Filtering
             GraphFilterPostProcessor(
@@ -352,6 +356,13 @@ def parse_args():
     # Retrieval arguments: retriever, top_k, alpha, rrf_k, use_tpt, no_kg
     g = p.add_argument_group("retrieval")
     g.add_argument("--retriever", choices=RETRIEVER_CHOICES, default="dense")
+    g.add_argument(
+        "--expansion",
+        choices=["title", "entity"],
+        default="title",
+        help="KG expansion: title = original KG2RAG (triplet entity must equal a doc key); "
+        "entity = link chunks sharing a normalised triplet entity (BioASQ)",
+    )
     g.add_argument("--top_k", type=int, default=10, help="Number of seed chunks")
     g.add_argument(
         "--alpha",
