@@ -127,6 +127,7 @@ class KGRetrievePostProcessor(BaseNodePostprocessor):
     chunks_index: Dict[str,Dict[str,str]] = Field
     # "title": original KG2RAG (triplet h/t must equal a doc key, as in HotpotQA titles).
     # "entity": link chunks that share a normalised triplet entity (see entity_expand).
+    # "entity+siblings": title-mode additions (doc siblings) plus entity-linked chunks.
     expansion: str = Field(default="title")
     hub_frac: float = Field(default=0.3)
 
@@ -140,10 +141,17 @@ class KGRetrievePostProcessor(BaseNodePostprocessor):
         query_bundle: Optional[QueryBundle] = None,
     ) -> List[NodeWithScore]:
         """Postprocess nodes"""
+        if self.expansion == "title":
+            return self._title_expand(nodes)
         if self.expansion == "entity":
             return entity_expand(self, nodes)
-        if self.expansion != "title":
-            raise ValueError(f"unknown expansion mode: {self.expansion}")
+        if self.expansion == "entity+siblings":
+            return merge_expansions(nodes, self._title_expand(nodes), entity_expand(self, nodes))
+        raise ValueError(f"unknown expansion mode: {self.expansion}")
+
+    def _title_expand(self, nodes: List[NodeWithScore]) -> List[NodeWithScore]:
+        """Original KG2RAG expansion (unchanged). On BioASQ only its sibling step fires:
+        unretrieved chunks of the 'highly related' seed docs."""
         top_k = len(nodes)
 
         retrieved_ids = set()
@@ -360,6 +368,20 @@ def entity_expand(self, nodes):
             added_nodes.append(NodeWithScore(node=TextNode(id_=cid, text=text), score=score))
     added_nodes = sorted(added_nodes, key=lambda x: (-x.score, x.node.id_))
     return nodes + added_nodes
+
+
+def merge_expansions(seeds, *expanded):
+    """Union of the chunks each expansion added after the seeds; a chunk added by
+    more than one keeps its highest score. Seeds first, then added nodes by score."""
+    n = len(seeds)
+    best = {}
+    for out in expanded:
+        for node in out[n:]:
+            cid = node.node.id_
+            if cid not in best or node.score > best[cid].score:
+                best[cid] = node
+    added = sorted(best.values(), key=lambda x: (-x.score, x.node.id_))
+    return list(seeds) + added
 
 
 class GraphFilterPostProcessor(BaseNodePostprocessor):

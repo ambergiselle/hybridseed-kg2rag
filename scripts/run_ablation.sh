@@ -8,7 +8,7 @@
 #   KG_DIR  KG folder, relative to code/   (default ../data/bioasq/kgs/extract_subkgs)
 #   TAG     suffix for output names       (default empty)
 #   RERANK_BS  reranker batch size        (default 128)
-#   EXPANSION  KG expansion title|entity   (default title)
+#   EXPANSION  KG expansion title|entity|entity+siblings (default title)
 # e.g. KG_DIR=../data/bioasq/kgs/extract_subkgs_sent TAG=_sent \
 #        bash scripts/run_ablation.sh dev kg dense   -> dev_kg_dense_sent.json
 

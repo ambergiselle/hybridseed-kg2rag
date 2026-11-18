@@ -358,10 +358,11 @@ def parse_args():
     g.add_argument("--retriever", choices=RETRIEVER_CHOICES, default="dense")
     g.add_argument(
         "--expansion",
-        choices=["title", "entity"],
+        choices=["title", "entity", "entity+siblings"],
         default="title",
         help="KG expansion: title = original KG2RAG (triplet entity must equal a doc key); "
-        "entity = link chunks sharing a normalised triplet entity (BioASQ)",
+        "entity = link chunks sharing a normalised triplet entity (BioASQ); "
+        "entity+siblings = title-mode sibling chunks plus entity-linked chunks",
     )
     g.add_argument("--top_k", type=int, default=10, help="Number of seed chunks")
     g.add_argument(

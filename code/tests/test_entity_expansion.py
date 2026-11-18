@@ -105,3 +105,46 @@ def test_already_retrieved_chunks_are_not_added():
     added = expand("entity", pool, seeds)
     assert "B##b1" not in added and "A##a1" not in added
     assert {"A##a2", "B##b2"} <= set(added)
+
+
+def bioasq_style_pool():
+    """URL doc keys. Seed doc P1 has an unretrieved sibling s2 with no shared entity
+    (only title mode's sibling step finds it); distractor ragmini_7 shares BRCA1
+    with the seed (only entity mode finds it)."""
+    t = {
+        ("http_pubmed_1", "s1"): [["BRCA1", "causes", "breast cancer"]],
+        ("http_pubmed_1", "s2"): [["TP53", "regulates", "apoptosis"]],
+        ("ragmini_7", "ragmini_7"): [["brca1", "is", "a gene"]],
+    }
+    for i in range(10, 20):
+        t[(f"ragmini_{i}", f"ragmini_{i}")] = [[f"e{i}", "is", f"f{i}"]]
+    return make_pool(t)
+
+
+def test_entity_plus_siblings_is_union_of_title_and_entity():
+    pool = bioasq_style_pool()
+    seeds = [seed("http_pubmed_1", "s1", 0.8), seed("ragmini_12", "ragmini_12", 0.3)]
+    title = expand("title", pool, seeds)
+    entity = expand("entity", pool, seeds)
+    both = expand("entity+siblings", pool, seeds)
+    assert set(title) == {"http_pubmed_1##s2"}          # sibling of the highly related seed doc
+    assert set(entity) == {"ragmini_7##ragmini_7"}      # shares normalised 'brca1'
+    assert both == {**title, **entity}                  # disjoint here, so scores carry over
+
+
+def test_entity_plus_siblings_keeps_max_score_on_overlap():
+    pool = title_style_pool()
+    seeds = [seed("A", "a1", 0.9), seed("C", "c1", 0.5)]
+    title, entity = expand("title", pool, seeds), expand("entity", pool, seeds)
+    both = expand("entity+siblings", pool, seeds)
+    assert set(both) == set(title) | set(entity)
+    assert all(both[c] == max(title.get(c, -1e9), entity.get(c, -1e9)) for c in both)
+
+
+def test_unknown_mode_raises():
+    import pytest
+    ents, doc2kg, chunks_index = title_style_pool()
+    pp = KGRetrievePostProcessor(dataset="bioasq", ents=ents, doc2kg=doc2kg,
+                                 chunks_index=chunks_index, expansion="bogus")
+    with pytest.raises(ValueError):
+        pp._postprocess_nodes([seed("A", "a1", 0.9)])
