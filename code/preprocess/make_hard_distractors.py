@@ -1,10 +1,12 @@
 """Setting B: mine 15 hard distractors per BioASQ question from rag-mini-bioasq.
 
-Query = question body. Two independent rankers over the whole (non-empty) corpus:
-BM25 (the pipeline's tokenizer) and BAAI/bge-base-en-v1.5 (cosine, bge query
-instruction) -- deliberately not the pipeline's mxbai model. Per question:
-    MD5(qid) even -> 8 from BM25 + 7 from bge;  odd -> 7 from BM25 + 8 from bge.
-BM25 picks are taken first; bge picks skip passages BM25 already took. If a list
+Query = question body. The pipeline's own two rankers, over the whole (non-empty)
+corpus, so each evaluated retriever faces its own hard negatives equally:
+BM25 (BM25Okapi on the pipeline's tokenizer, as in retrievers.py) and dense
+mxbai-embed-large-v1 (llama_index HuggingFaceEmbedding as configured by
+kg_rag_distractor.init_models; normalised embeddings, cosine). Per question:
+    MD5(qid) even -> 8 from BM25 + 7 from mxbai;  odd -> 7 from BM25 + 8 from mxbai.
+BM25 picks are taken first; mxbai picks skip passages BM25 already took. If a list
 runs out, the shortfall is filled from the next-ranked passages of the other list.
 Ties are broken by MD5(qid + passage_id).
 
@@ -12,7 +14,8 @@ Leakage filter, applied to every candidate before selection (first match is
 recorded as the reason):
     doc     passage is from the same PubMed doc as a gold snippet
     snippet passage contains a gold snippet's normalised text, or more than 50%
-            of a gold snippet's (unique) tokens
+            of a gold snippet's unique content words (tokens minus English
+            stopwords, scikit-learn's list; punctuation is never a token)
     answer  passage contains an exact-answer string or synonym
             (normalised, matched on word boundaries)
 
@@ -34,10 +37,10 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # code/
 from pools import gold_pmids, skip_empty_passages  # noqa: E402
 from retrievers import tokenize  # noqa: E402
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "bioasq")
-BGE = "BAAI/bge-base-en-v1.5"
-BGE_QUERY = "Represent this sentence for searching relevant passages: "
+DENSE = "mixedbread-ai/mxbai-embed-large-v1"  # the pipeline's --embed_model default
 N, DEPTH = 15, 2000  # distractors per question; ranked candidates kept per list
 
 
@@ -48,6 +51,11 @@ def md5(s):
 def norm(s):
     """Lower-case, drop punctuation (as evaluate.normalize), collapse whitespace."""
     return " ".join(re.sub(r"[^\w\s]", " ", s.lower()).split())
+
+
+def content_words(text):
+    """Unique tokens (pipeline tokenizer, so no punctuation) minus English stopwords."""
+    return set(tokenize(text)) - ENGLISH_STOP_WORDS
 
 
 def answer_strings(q):
@@ -65,16 +73,16 @@ class Leakage:
     def __init__(self, q):
         self.pmids = gold_pmids(q)
         self.snip_norm = [norm(s["text"]) for s in q["snippets"]]
-        self.snip_tok = [set(tokenize(s["text"])) for s in q["snippets"]]
+        self.snip_tok = [content_words(s["text"]) for s in q["snippets"]]
         self.ans = [re.compile(rf"(?<!\w){re.escape(a)}(?!\w)") for a in answer_strings(q)]
 
-    def reasons(self, pid, text_norm, toks):
+    def reasons(self, pid, text_norm, words):
         """All filters a passage fails, in order doc, snippet, answer."""
         out = []
         if pid in self.pmids:
             out.append("doc")
         if any(s and s in text_norm for s in self.snip_norm) or any(
-            st and len(st & toks) / len(st) > 0.5 for st in self.snip_tok
+            st and len(st & words) / len(st) > 0.5 for st in self.snip_tok
         ):
             out.append("snippet")
         if any(p.search(text_norm) for p in self.ans):
@@ -88,15 +96,18 @@ def main():
     p.add_argument("--reference", default=f"{DATA}/distractors_15.json",
                    help="existing distractor file: same question ids and key order")
     p.add_argument("--out", default=f"{DATA}/distractors_hard15.json")
-    p.add_argument("--sources_out", help="optional JSON with the source list of each pick")
+    p.add_argument("--sources_out", help="JSON with the source list (bm25 / mxbai) of each pick "
+                   "(default: <out>_sources.json)")
     p.add_argument("--device", default="cuda")
     a = p.parse_args()
-    if os.path.exists(a.out):
-        sys.exit(f"{a.out} exists; refusing to overwrite")
+    a.sources_out = a.sources_out or a.out[: -len(".json")] + "_sources.json"
+    for f in (a.out, a.sources_out):
+        if os.path.exists(f):
+            sys.exit(f"{f} exists; refusing to overwrite")
 
     from datasets import load_dataset
     from rank_bm25 import BM25Okapi
-    from sentence_transformers import SentenceTransformer
+    from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 
     questions = {str(q["id"]): q for f in a.splits for q in json.load(open(f))}
     ref = json.load(open(a.reference))
@@ -107,19 +118,18 @@ def main():
     pids = [r["id"] for r in corpus]
     texts = [r["passage"] for r in corpus]
     toks = [tokenize(t) for t in texts]
-    tokset = [set(t) for t in toks]
+    words = [set(t) - ENGLISH_STOP_WORDS for t in toks]
     tnorm = [norm(t) for t in texts]
     print(f"corpus: {len(pids)} non-empty passages")
 
     bm25 = BM25Okapi(toks)
-    model = SentenceTransformer(BGE, device=a.device)
-    model.max_seq_length = 512
-    P = model.encode(texts, batch_size=128, normalize_embeddings=True, show_progress_bar=True,
-                     convert_to_numpy=True)
+    embed = HuggingFaceEmbedding(model_name=DENSE, device=a.device)  # as init_models
+    P = np.asarray(embed.get_text_embedding_batch(texts, show_progress=True), dtype=np.float32)
+    P /= np.linalg.norm(P, axis=1, keepdims=True)  # cosine, as the vector index
 
     qids = list(ref)  # keep the reference key order
-    Q = model.encode([BGE_QUERY + questions[q]["body"] for q in qids], batch_size=128,
-                     normalize_embeddings=True, convert_to_numpy=True)
+    Q = np.asarray([embed.get_query_embedding(questions[q]["body"]) for q in qids], dtype=np.float32)
+    Q /= np.linalg.norm(Q, axis=1, keepdims=True)
 
     out, sources = {}, {}
     first = Counter()  # removed candidates, by first failing filter (among those examined)
@@ -131,10 +141,10 @@ def main():
         leak = Leakage(q)
         lists = {
             "bm25": ranked(np.asarray(bm25.get_scores(tokenize(q["body"]))), qid, pids),
-            "bge": ranked(P @ Q[qi], qid, pids),
+            "mxbai": ranked(P @ Q[qi], qid, pids),
         }
-        quota = {"bm25": 8, "bge": 7} if int(md5(qid), 16) % 2 == 0 else {"bm25": 7, "bge": 8}
-        pos = {"bm25": 0, "bge": 0}
+        quota = {"bm25": 8, "mxbai": 7} if int(md5(qid), 16) % 2 == 0 else {"bm25": 7, "mxbai": 8}
+        pos = {"bm25": 0, "mxbai": 0}
         cache = {}
 
         def next_valid(name, taken):
@@ -148,7 +158,7 @@ def main():
                     continue
                 if i not in cache:
                     examined += 1
-                    r = leak.reasons(pids[i], tnorm[i], tokset[i])
+                    r = leak.reasons(pids[i], tnorm[i], words[i])
                     cache[i] = r
                     if r:
                         removed += 1
@@ -160,8 +170,8 @@ def main():
 
         picks, src = [], []
         taken = set()
-        for name in ("bm25", "bge"):
-            other = "bge" if name == "bm25" else "bm25"
+        for name in ("bm25", "mxbai"):
+            other = "mxbai" if name == "bm25" else "bm25"
             for _ in range(quota[name]):
                 i = next_valid(name, taken)
                 s = name
@@ -179,14 +189,13 @@ def main():
 
     with open(a.out, "w") as f:
         json.dump(out, f)
-    if a.sources_out:
-        with open(a.sources_out, "w") as f:
-            json.dump(sources, f)
+    with open(a.sources_out, "w") as f:
+        json.dump(sources, f)
 
     tot = sum(split.values())
-    print(f"saved {len(out)} questions x {N} to {a.out}")
-    print(f"split: bm25 {split['bm25']} ({split['bm25'] / tot:.1%}), bge {split['bge']} ({split['bge'] / tot:.1%}); "
-          f"fills from the other list: {fills}; bge candidates skipped as already taken by BM25: {dedup}")
+    print(f"saved {len(out)} questions x {N} to {a.out} (sources: {a.sources_out})")
+    print(f"split: bm25 {split['bm25']} ({split['bm25'] / tot:.1%}), mxbai {split['mxbai']} ({split['mxbai'] / tot:.1%}); "
+          f"fills from the other list: {fills}; mxbai candidates skipped as already taken by BM25: {dedup}")
     print(f"candidates examined: {examined}, removed by the leakage filter: {removed} ({removed / max(examined, 1):.1%})")
     print("removed, by first failing filter: " + ", ".join(f"{k} {first[k]}" for k in ("doc", "snippet", "answer")))
     print("failing each filter (a candidate can fail several): " + ", ".join(f"{k} {anyf[k]}" for k in ("doc", "snippet", "answer")))

@@ -7,7 +7,8 @@
    the pipeline's own pool and retrieval code. Random-distractor seeds are checked
    against the saved dev_plain_*.json seed_docs.
 3. Manual check: 10 dev questions (lowest MD5(qid)) with up to 5 gold snippets and 5
-   hard distractors (alternating BM25 / bge picks when --sources is given).
+   hard distractors (alternating BM25 / dense-mined picks; source list read from
+   --sources, default distractors_hard15_sources.json next to --hard, if present).
 """
 import argparse
 import hashlib
@@ -28,7 +29,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--hard", default=f"{D}/distractors_hard15.json")
     p.add_argument("--random", default=f"{D}/distractors_15.json")
-    p.add_argument("--sources", help="JSON from make_hard_distractors.py --sources_out")
+    p.add_argument("--sources", help="per-pick source list from make_hard_distractors.py "
+                   "(default: <hard>_sources.json if it exists)")
     p.add_argument("--manual_md", help="write the manual-check listing here (also printed)")
     a = p.parse_args()
 
@@ -39,7 +41,8 @@ def main():
     from retrievers import build_retriever
 
     hard, rand = json.load(open(a.hard)), json.load(open(a.random))
-    sources = json.load(open(a.sources)) if a.sources else None
+    src_path = a.sources or a.hard[: -len(".json")] + "_sources.json"
+    sources = json.load(open(src_path)) if os.path.exists(src_path) else None
     dev = json.load(open(f"{D}/dev_200.json"))
     test = json.load(open(f"{D}/test_1400.json"))
 
@@ -47,6 +50,10 @@ def main():
     ids = {str(q["id"]) for q in dev + test}
     bad = [q for q in ids if len(hard.get(q, [])) != 15 or len(set(hard[q])) != 15]
     print(f"hard file: {len(hard)} questions; with 15 distinct distractors: {len(ids) - len(bad)}/{len(ids)}")
+    if sources:
+        from collections import Counter
+        c = Counter(s for q in ids for s in sources[q])
+        print("source split: " + ", ".join(f"{k} {v} ({v / sum(c.values()):.1%})" for k, v in sorted(c.items())))
     ov = sum(len(set(hard[q]) & set(rand[q])) for q in ids)
     print(f"overlap with the random distractors: {ov} of {15 * len(ids)} picks")
 
@@ -103,14 +110,14 @@ def main():
         order = list(range(15))
         if sources:
             b = [j for j, s in enumerate(sources[qid]) if s == "bm25"]
-            g = [j for j, s in enumerate(sources[qid]) if s == "bge"]
+            g = [j for j, s in enumerate(sources[qid]) if s != "bm25"]
             order = [x for pair in zip(b, g) for x in pair] + b[len(g):] + g[len(b):]
         lines.append("\n**Hard distractors** (first 5):\n")
         for j in order[:5]:
             pid = hard[qid][j]
             src = f"{sources[qid][j]} " if sources else ""
             t = passage.get(pid, "")
-            lines.append(f"- [{src}#{j}, ragmini {pid}] {t[:350].strip()}{'…' if len(t) > 350 else ''}")
+            lines.append(f"- [{src}position {j}, ragmini {pid}] {t[:350].strip()}{'…' if len(t) > 350 else ''}")
         lines.append("")
     text = "\n".join(lines)
     print("\n" + text)
