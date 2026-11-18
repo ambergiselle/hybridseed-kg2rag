@@ -173,8 +173,11 @@ class FuseRerankRetriever(_DenseAndBM25Base):
     cross-encoder ``reranker`` on (query, chunk text) and the top-k by reranker score
     are the seeds; equal scores are ordered by ``tie_break_key``.
 
-    ``node.score`` is the raw reranker score (a logit, roughly -10..10), not a
-    similarity in [0, 1] like the other retrievers' scores."""
+    ``node.score`` is the sigmoid of the reranker logit (FlagReranker
+    ``normalize=True``), so it lies in (0, 1) like the other retrievers' scores.
+    Raw logits are mostly negative, and KG2RAG's GraphFilter competes seed-score
+    edge weights against fixed 0.0-weight query edges; sigmoid keeps the reranker
+    order and avoids that sign effect."""
 
     def __init__(self, index, doc_chunks, top_k, reranker, qid=""):
         super().__init__(index, doc_chunks, top_k, qid=qid)
@@ -196,7 +199,7 @@ class FuseRerankRetriever(_DenseAndBM25Base):
         cands = self.candidates(q)
         if not cands:
             return []
-        scores = self.reranker.compute_score([(q, node.text) for node in cands])
+        scores = self.reranker.compute_score([(q, node.text) for node in cands], normalize=True)
         if not isinstance(scores, list):  # FlagReranker returns a float for a single pair
             scores = [scores]
         ranked = sorted(

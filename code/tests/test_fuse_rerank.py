@@ -3,6 +3,7 @@
 Run from code/:  python -m pytest tests/test_fuse_rerank.py -q
 """
 
+import math
 import os
 import sys
 
@@ -34,9 +35,12 @@ class FakeReranker:
     def __init__(self, table):
         self.table, self.calls = table, []
 
-    def compute_score(self, pairs):
+    def compute_score(self, pairs, normalize=False):
         self.calls.append([t for _, t in pairs])
+        self.normalize = normalize
         out = [self.table[t.split()[0]] for _, t in pairs]
+        if normalize:  # FlagReranker normalize=True: sigmoid of the logit
+            out = [1 / (1 + math.exp(-x)) for x in out]
         return out[0] if len(out) == 1 else out
 
 
@@ -47,6 +51,10 @@ def toy(cls, top_k=3, **kw):
     r.dense_scores = lambda q: [DENSE[n.id_] for n in r.doc_chunks]
     r.bm25_scores = lambda q: [BM25[n.id_] for n in r.doc_chunks]
     return r
+
+
+def sig(x):
+    return 1 / (1 + math.exp(-x))
 
 
 def ids(nodes):
@@ -75,7 +83,8 @@ def test_seeds_are_reranked_union_with_md5_tie_break():
     # c3 (3.0) first; c1 and c4 tie at 1.5 -> MD5(qid + chunk_id) order
     tied = sorted(["c1", "c4"], key=lambda c: tie_break_key(QID, c))
     assert ids(seeds) == ["c3"] + tied
-    assert [n.score for n in seeds] == [3.0, 1.5, 1.5]  # raw reranker scores
+    assert rr.normalize is True
+    assert [n.score for n in seeds] == pytest.approx([sig(3.0), sig(1.5), sig(1.5)])  # sigmoid scores
 
 
 def test_single_candidate_float_score():
@@ -83,4 +92,4 @@ def test_single_candidate_float_score():
     fr = toy(FuseRerankRetriever, top_k=1, reranker=FakeReranker(one))
     fr.bm25_scores = lambda q: [DENSE[n.id_] for n in fr.doc_chunks]  # same top-1 as dense
     seeds = fr.retrieve("q")
-    assert ids(seeds) == ["c0"] and seeds[0].score == -2.0
+    assert ids(seeds) == ["c0"] and seeds[0].score == pytest.approx(sig(-2.0))
