@@ -391,4 +391,88 @@ if all(os.path.exists(f"{T}/{f}") for _, f in FUSE):
     P(f"**Pre-declared rule** (higher dev SAcc in KG-64 entity+siblings; tie → LAcc; tie → keep rrf): "
       f"rrf {sa['rrf']:.3f} / {la['rrf']:.3f}, fuse_rerank {sa['fuse_rerank']:.3f} / {la['fuse_rerank']:.3f} (SAcc / LAcc). "
       f"Winner: **{win}**, decided by {why}.\n")
+# ---------------------------------------------------------------- 8. Setting B (hard distractors)
+BRUNS = {("kg64es", r): f"dev_kg_{r}_hardB_entsib.json" for r in RETR}
+BRUNS.update({("plain", r): f"dev_plain_{r}_hardB.json" for r in RETR})
+if all(os.path.exists(f"{T}/{f}") for f in BRUNS.values()):
+    def score_file(path):
+        pred = json.load(open(path))
+        rows = {}
+        for qid in QIDS:
+            q = gold[qid]
+            ents, just = E.parse_response(pred["answer"][qid])
+            s, l, mrr = E.factoid_scores(ents, q["exact_answer"])
+            gd = E.answer_bearing_docs(q)
+            sd = pred["seed_docs"][qid]
+            rows[qid] = dict(s=s, l=l, mrr=mrr, seeds=sd,
+                             hit=E.hit_rate_at_k(sd, gd, 10) if gd else None,
+                             smrr=E.retrieval_mrr(sd, gd) if gd else None,
+                             sp=frozenset(map(tuple, pred["sp"][qid])))
+        return rows
+    B = {k: score_file(f"{T}/{f}") for k, f in BRUNS.items()}
+    for r in RETR:
+        assert all(B[("plain", r)][q]["seeds"] == B[("kg64es", r)][q]["seeds"] for q in QIDS)
+    BMODES = [("kg64es", "KG2RAG, KG-64, entity+siblings"), ("plain", "Plain RAG")]
+    pct = lambda xs: mean(xs)
+    P("## 8. Setting B: hard distractors\n")
+    P("Same 200 dev questions and gold snippets; only the 15 distractors per question change, from random "
+      "rag-mini passages (Setting A, `distractors_15.json`) to mined hard negatives (Setting B, "
+      "`distractors_hard15.json`: BM25 + mxbai, leakage-filtered). The method is frozen. Setting A columns are "
+      "the KG-64 entity+siblings and plain runs of section 1.\n")
+    P("| Mode | Retriever | SAcc A | SAcc B | Δ | LAcc A | LAcc B | Δ | Hit@10 A | Hit@10 B | Seed MRR A | Seed MRR B | Gold chunks in context A | B |")
+    P("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for m, name in BMODES:
+        for r in RETR:
+            a_, b_ = S[(m, r)], B[(m, r)]
+            def g(rows, k): return [x[k] for x in rows.values() if x[k] is not None]
+            gc = lambda rows: mean([sum(not d.startswith("ragmini_") for d, _ in x["sp"]) for x in rows.values()])
+            sa, sb, la, lb = pct(g(a_, "s")), pct(g(b_, "s")), pct(g(a_, "l")), pct(g(b_, "l"))
+            P(f"| {name} | {r} | {sa:.3f} | {sb:.3f} | {(sb - sa) * 100:+.1f} | {la:.3f} | {lb:.3f} | {(lb - la) * 100:+.1f} | "
+              f"{pct(g(a_, 'hit')):.3f} | {pct(g(b_, 'hit')):.3f} | {pct(g(a_, 'smrr')):.3f} | {pct(g(b_, 'smrr')):.3f} | "
+              f"{gc(a_):.2f} | {gc(b_):.2f} |")
+    P("\nHit@10 and seed MRR are over the 145 questions with an answer-bearing doc; seeds are identical across the two "
+      "modes of a setting (checked), so they are per retriever. Δ is B − A in accuracy points.\n")
+
+    def mcn(xa, xb, key):
+        both = sum(xa[q][key] and xb[q][key] for q in QIDS)
+        ao = sum(xa[q][key] and not xb[q][key] for q in QIDS)
+        bo = sum(xb[q][key] and not xa[q][key] for q in QIDS)
+        p = binomtest(min(ao, bo), ao + bo, 0.5).pvalue if ao + bo else 1.0
+        return both, ao, bo, len(QIDS) - both - ao - bo, p
+
+    def holm(rows):
+        order = sorted(range(len(rows)), key=lambda i: rows[i]["p"]); run = 0.0
+        for rank, i in enumerate(order):
+            run = max(run, min(1.0, (len(rows) - rank) * rows[i]["p"])); rows[i]["holm"] = run
+
+    def table(rows, title):
+        P(title)
+        P("| Comparison | Within | Metric | Both right | A only | B only | Both wrong | Δ (A−B) | p (exact) | p (Holm) |")
+        P("|---|---|---|---|---|---|---|---|---|---|")
+        for x in rows:
+            star = " *" if x["p"] < 0.05 else ""
+            P(f"| {x['fam']} | {x['ctx']} | {x['lab']} | {x['both']} | {x['ao']} | {x['bo']} | {x['bw']} | "
+              f"{x['d'] * 100:+.1f} | {x['p']:.3f}{star} | {x['holm']:.3f} |")
+        P("")
+
+    rd = []
+    for m, name in BMODES:
+        for key, lab in [("s", "SAcc"), ("l", "LAcc")]:
+            xa, xb = B[(m, "rrf")], B[(m, "dense")]
+            both, ao, bo, bw, p = mcn(xa, xb, key)
+            rd.append(dict(fam="RRF vs dense", ctx=f"{name} (B)", lab=lab, both=both, ao=ao, bo=bo, bw=bw, p=p,
+                           d=mean([xa[q][key] for q in QIDS]) - mean([xb[q][key] for q in QIDS])))
+    holm(rd)
+    table(rd, f"McNemar exact tests in Setting B, A = RRF, B = dense. Holm over these {len(rd)} tests.\n")
+    ab = []
+    for m, name in BMODES:
+        for r in RETR:
+            for key, lab in [("s", "SAcc"), ("l", "LAcc")]:
+                xa, xb = B[(m, r)], S[(m, r)]
+                both, ao, bo, bw, p = mcn(xa, xb, key)
+                ab.append(dict(fam="Setting B vs A", ctx=f"{name}, {r}", lab=lab, both=both, ao=ao, bo=bo, bw=bw, p=p,
+                               d=mean([xa[q][key] for q in QIDS]) - mean([xb[q][key] for q in QIDS])))
+    holm(ab)
+    table(ab, f"Setting B vs Setting A per configuration (paired by question), A = Setting B, B = Setting A. "
+              f"Holm over these {len(ab)} tests.\n")
 print("\n".join(out))

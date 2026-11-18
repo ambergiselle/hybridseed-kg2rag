@@ -1,4 +1,4 @@
-# BioASQ dev (200 questions): plain RAG vs KG2RAG, KG-64 vs KG-sent, title vs entity+siblings expansion, fuse_rerank seeds
+# BioASQ dev (200 questions): plain RAG vs KG2RAG, KG-64 vs KG-sent, title vs entity+siblings expansion, fuse_rerank seeds, Setting B (hard distractors)
 
 ## Summary
 
@@ -19,6 +19,8 @@ Their Holm-adjusted p-values are 0.797 and above. Each comparison has only 3–2
 
 **fuse_rerank does not replace RRF (pre-declared rule).** fuse_rerank re-scores the union of the dense and BM25 top-10 with bge-reranker-large and keeps the top 10 (section 7). It has the best seed MRR of all retrievers (0.791 vs 0.772 dense, 0.770 RRF; Hit@10 0.972, same as dense). The rule was fixed before the runs: higher dev SAcc in KG-64 entity+siblings; tie → LAcc; tie → keep RRF. There, RRF has SAcc 0.500 against fuse_rerank's 0.475 (−2.5: 4 vs 9 discordant, p = 0.267), so **RRF stays**. fuse_rerank has the best LAcc of all 17 dev runs (0.620, +2.5 over RRF: 10 vs 5, p = 0.302). In plain RAG it sits between dense and RRF (SAcc 0.480, LAcc 0.585). None of the 8 fuse_rerank tests is near significance (all Holm-adjusted p = 1.000).
 
+**Setting B (hard distractors): RRF loses its edge and falls behind dense (section 8).** With the 15 random distractors replaced by mined hard negatives (BM25 + mxbai, leakage-filtered), and the method frozen, seed Hit@10 drops from 0.972 to 0.931 for dense, from 0.959 to 0.869 for RRF and from 0.897 to 0.772 for BM25. Accuracy drops less than retrieval: dense −1.5 SAcc in KG mode and −1.0 in plain. RRF drops most: KG2RAG + RRF goes from 0.500 to 0.445 SAcc (0 questions gained, 11 lost, p = 0.001, Holm 0.012 over the 12 A-vs-B tests), the only A-vs-B difference that survives Holm. Within Setting B, RRF is behind dense in both modes: KG −3.0 SAcc (1 vs 7, p = 0.070, Holm 0.211) and plain −4.0 SAcc (1 vs 9, p = 0.021, Holm 0.086). So RRF's small dev edge over dense in KG-64 entity+siblings (Setting A: +1.0 SAcc, 2 vs 0, p = 0.5) does not hold under hard distractors.
+
 **Ceiling (unchanged).** For 55 of the 200 dev questions, no gold snippet contains an exact-answer string. Every run scores 0–2% SAcc on them, which caps reachable SAcc on dev at about 73%.
 
 ## Setup and provenance
@@ -35,12 +37,14 @@ Their Holm-adjusted p-values are 0.797 and above. Each comparison has only 3–2
   - `dev_kg_{r}_entsib`: KG-64, entity+siblings, 2026-11-18
   - `dev_kg_{r}_sent_entsib`: KG-sent, entity+siblings, 2026-11-18
   - `dev_plain_fuse_rerank`, `dev_kg_fuse_rerank_entsib`: fuse_rerank seeds (commits `7a2e441`, `766c5a0`), plain and KG-64 entity+siblings, 2026-11-18
+  - Setting B (hard distractors), 2026-11-19: `dev_kg_{r}_hardB_entsib` (KG-64 entity+siblings) and `dev_plain_{r}_hardB` (plain), with `DISTRACTORS=distractors_hard15.json` (commit `6bacf09`, built by `code/preprocess/make_hard_distractors.py`) and `KG_DIR=data/bioasq/kgs/extract_subkgs_hard`. That KG folder is a copy of `extract_subkgs` plus the 979 new dev hard-distractor passages, extracted with the KG-64 extractor (`code/preprocess/extract_kg_bioasq_kg64.py`, commit `ce5ca3b`; 14 with no triplets, 0 failed); dev coverage 5,587/5,587 passages, 200/200 questions.
 
   Seed lists are identical across all five modes for every retriever (200/200), and across both fuse_rerank runs.
-- Reranker batch size: plain and KG-64 title used 128 (the FlagReranker default). All KG-sent runs and all entity+siblings runs used 8, with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, because 128 and 32 ran out of GPU memory next to vLLM on the KG-sent candidates. The batch-4 fallback was never needed. Batch 32 vs 128 gave a max absolute score difference of 1.05e-5 and identical rankings (3 dev questions × 160 pairs). The two fuse_rerank runs also used 8 with expandable segments. Logs: `output/logs/dev_kg_sent_batchsizes.txt`, `output/logs/dev_kg_entsib_batchsizes.txt`, `output/logs/dev_fuse_batchsizes.txt`.
-- None of the 17 runs logged "Sample … failed", and all 3,400 answers are non-empty.
+- Reranker batch size: plain and KG-64 title used 128 (the FlagReranker default). All KG-sent runs and all entity+siblings runs used 8, with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, because 128 and 32 ran out of GPU memory next to vLLM on the KG-sent candidates. The batch-4 fallback was never needed. Batch 32 vs 128 gave a max absolute score difference of 1.05e-5 and identical rankings (3 dev questions × 160 pairs). The two fuse_rerank runs and all six Setting B runs also used 8 with expandable segments (Setting B log: `output/logs/dev_hardB_status.txt`). Logs: `output/logs/dev_kg_sent_batchsizes.txt`, `output/logs/dev_kg_entsib_batchsizes.txt`, `output/logs/dev_fuse_batchsizes.txt`.
+- None of the 23 runs logged "Sample … failed", and all 4,600 answers are non-empty.
+- vLLM: Setting A dev runs used `--gpu-memory-utilization 0.73`; from Setting B onward 0.72 (other flags unchanged), because the restarted server no longer left room for the embedder and reranker at 0.73. Consistency check at 0.72: plain + dense, Setting A, first 20 dev questions gave answers, supporting chunks and seeds identical to `dev_plain_dense.json` (20/20; `output/bioasq/settingB/dev_plain_dense_check072.json`).
 - Generator: Llama-3.1-8B-Instruct (vLLM). Metrics are from `code/evaluate.py` with `--top_k 10`; the per-question recomputation matches every `.eval.txt`.
-- Reproduce: sections 1–5 and 7 with `python tools/stage3_analysis.py`, section 6 with `python tools/expansion_stats.py`, the section 7 seed and score-scale checks with `python tools/fuse_stage1.py <dir>` then `python tools/fuse_attr.py <dir>` (all run from `code/`, read-only, no LLM).
+- Reproduce: sections 1–5, 7 and 8 with `python tools/stage3_analysis.py`, section 6 with `python tools/expansion_stats.py`, the section 7 seed and score-scale checks with `python tools/fuse_stage1.py <dir>` then `python tools/fuse_attr.py <dir>` (all run from `code/`, read-only, no LLM).
 
 ## 1. All 15 dev runs
 
@@ -333,6 +337,47 @@ McNemar exact tests, A = fuse_rerank. Holm is given over these 8 pre-declared te
 **Seed level and score scale (no LLM, `tools/fuse_stage1.py`, `tools/fuse_attr.py`).** The union holds 14.4 chunks on average (10–19). Compared with dense alone, fuse_rerank has a gold seed chunk dense lacks for 65 of 200 questions and an answer-bearing seed doc dense lacks for 31 of 145, but Hit@10 changes for only 2 questions (1 rescued, 1 lost), so it mostly swaps gold chunks. Gold seed chunks per question: dense 6.67, BM25 4.98, RRF 6.05, fuse_rerank 6.62.
 
 Seed scores matter only in KG mode: expansion averages them to pick "highly related" docs and score added chunks, and GraphFilter uses them as edge weights in a maximum spanning tree that also contains fixed 0.0-weight query co-occurrence edges. Raw reranker logits are negative for 59% of fuse_rerank seeds, which every other retriever's scores never are. With raw logits instead of sigmoid, the final KG-64 entity+siblings context differed for 10 of 200 questions: 4 from the sign (query edges beating negative weights) and 6 from sigmoid's nonlinearity in the averaging; 1 question's sibling set also differed. (Re-running from the committed tools, which recover logits from the sigmoid scores, reproduces these counts; one of the 6 then comes out identical at float precision.) The runs use sigmoid scores (FlagReranker `normalize=True`, commit `766c5a0`), which leave the seed order unchanged (200/200).
+
+## 8. Setting B: hard distractors
+
+Same 200 dev questions and gold snippets; only the 15 distractors per question change, from random rag-mini passages (Setting A, `distractors_15.json`) to mined hard negatives (Setting B, `distractors_hard15.json`: BM25 + mxbai, leakage-filtered). The method is frozen. Setting A columns are the KG-64 entity+siblings and plain runs of section 1.
+
+| Mode | Retriever | SAcc A | SAcc B | Δ | LAcc A | LAcc B | Δ | Hit@10 A | Hit@10 B | Seed MRR A | Seed MRR B | Gold chunks in context A | B |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| KG2RAG, KG-64, entity+siblings | dense | 0.490 | 0.475 | -1.5 | 0.605 | 0.585 | -2.0 | 0.972 | 0.931 | 0.772 | 0.717 | 6.46 | 5.89 |
+| KG2RAG, KG-64, entity+siblings | bm25 | 0.455 | 0.455 | +0.0 | 0.560 | 0.585 | +2.5 | 0.897 | 0.772 | 0.670 | 0.434 | 5.76 | 4.11 |
+| KG2RAG, KG-64, entity+siblings | rrf | 0.500 | 0.445 | -5.5 | 0.595 | 0.570 | -2.5 | 0.959 | 0.869 | 0.770 | 0.717 | 6.26 | 5.60 |
+| Plain RAG | dense | 0.490 | 0.480 | -1.0 | 0.595 | 0.570 | -2.5 | 0.972 | 0.931 | 0.772 | 0.717 | 6.67 | 5.88 |
+| Plain RAG | bm25 | 0.460 | 0.445 | -1.5 | 0.555 | 0.550 | -0.5 | 0.897 | 0.772 | 0.670 | 0.434 | 4.98 | 2.67 |
+| Plain RAG | rrf | 0.475 | 0.440 | -3.5 | 0.570 | 0.545 | -2.5 | 0.959 | 0.869 | 0.770 | 0.717 | 6.05 | 5.03 |
+
+Hit@10 and seed MRR are over the 145 questions with an answer-bearing doc; seeds are identical across the two modes of a setting (checked), so they are per retriever. Δ is B − A in accuracy points.
+
+McNemar exact tests in Setting B, A = RRF, B = dense. Holm over these 4 tests.
+
+| Comparison | Within | Metric | Both right | A only | B only | Both wrong | Δ (A−B) | p (exact) | p (Holm) |
+|---|---|---|---|---|---|---|---|---|---|
+| RRF vs dense | KG2RAG, KG-64, entity+siblings (B) | SAcc | 88 | 1 | 7 | 104 | -3.0 | 0.070 | 0.211 |
+| RRF vs dense | KG2RAG, KG-64, entity+siblings (B) | LAcc | 109 | 5 | 8 | 78 | -1.5 | 0.581 | 0.581 |
+| RRF vs dense | Plain RAG (B) | SAcc | 87 | 1 | 9 | 103 | -4.0 | 0.021 * | 0.086 |
+| RRF vs dense | Plain RAG (B) | LAcc | 107 | 2 | 7 | 84 | -2.5 | 0.180 | 0.359 |
+
+Setting B vs Setting A per configuration (paired by question), A = Setting B, B = Setting A. Holm over these 12 tests.
+
+| Comparison | Within | Metric | Both right | A only | B only | Both wrong | Δ (A−B) | p (exact) | p (Holm) |
+|---|---|---|---|---|---|---|---|---|---|
+| Setting B vs A | KG2RAG, KG-64, entity+siblings, dense | SAcc | 94 | 1 | 4 | 101 | -1.5 | 0.375 | 1.000 |
+| Setting B vs A | KG2RAG, KG-64, entity+siblings, dense | LAcc | 114 | 3 | 7 | 76 | -2.0 | 0.344 | 1.000 |
+| Setting B vs A | KG2RAG, KG-64, entity+siblings, bm25 | SAcc | 80 | 11 | 11 | 98 | +0.0 | 1.000 | 1.000 |
+| Setting B vs A | KG2RAG, KG-64, entity+siblings, bm25 | LAcc | 102 | 15 | 10 | 73 | +2.5 | 0.424 | 1.000 |
+| Setting B vs A | KG2RAG, KG-64, entity+siblings, rrf | SAcc | 89 | 0 | 11 | 100 | -5.5 | 0.001 * | 0.012 |
+| Setting B vs A | KG2RAG, KG-64, entity+siblings, rrf | LAcc | 107 | 7 | 12 | 74 | -2.5 | 0.359 | 1.000 |
+| Setting B vs A | Plain RAG, dense | SAcc | 93 | 3 | 5 | 99 | -1.0 | 0.727 | 1.000 |
+| Setting B vs A | Plain RAG, dense | LAcc | 110 | 4 | 9 | 77 | -2.5 | 0.267 | 1.000 |
+| Setting B vs A | Plain RAG, bm25 | SAcc | 79 | 10 | 13 | 98 | -1.5 | 0.678 | 1.000 |
+| Setting B vs A | Plain RAG, bm25 | LAcc | 99 | 11 | 12 | 78 | -0.5 | 1.000 | 1.000 |
+| Setting B vs A | Plain RAG, rrf | SAcc | 88 | 0 | 7 | 105 | -3.5 | 0.016 * | 0.172 |
+| Setting B vs A | Plain RAG, rrf | LAcc | 103 | 6 | 11 | 80 | -2.5 | 0.332 | 1.000 |
 
 ### Notes on section 5
 
