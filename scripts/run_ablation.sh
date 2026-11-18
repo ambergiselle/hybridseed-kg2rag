@@ -7,6 +7,7 @@
 # Env overrides (defaults reproduce the original runs):
 #   KG_DIR  KG folder, relative to code/   (default ../data/bioasq/kgs/extract_subkgs)
 #   TAG     suffix for output names       (default empty)
+#   RERANK_BS  reranker batch size        (default 128)
 # e.g. KG_DIR=../data/bioasq/kgs/extract_subkgs_sent TAG=_sent \
 #        bash scripts/run_ablation.sh dev kg dense   -> dev_kg_dense_sent.json
 
@@ -31,6 +32,7 @@ case "$MODE" in
 
 KG=${KG_DIR:-../data/bioasq/kgs/extract_subkgs}
 TAG=${TAG:-}
+RERANK_BS=${RERANK_BS:-128}
 DISTRACTORS=../data/bioasq/distractors_15.json
 
 cd "$(dirname "$0")/../code"
@@ -47,6 +49,6 @@ for r in ${RETRIEVERS[@]}; do
              
   python kg_rag_distractor.py --retriever "${r}" ${EXTRA} \
     --data_path "${DATA}" --kg_dir "${KG}" --distractor_file "${DISTRACTORS}" \
-    --result_path "${out}"
+    --result_path "${out}" --rerank_batch_size "${RERANK_BS}"
   python evaluate.py "${out}" "${DATA}" --top_k 10 | tee "${out%.json}.eval.txt"
 done

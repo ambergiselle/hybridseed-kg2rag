@@ -303,7 +303,11 @@ def main(args):
     kg = read_kg(args.kg_dir)
 
     # Step 4: Load bge-reranker
-    reranker = FlagReranker(model_name_or_path=args.reranker, device=args.device)
+    reranker = FlagReranker(
+        model_name_or_path=args.reranker,
+        device=args.device,
+        batch_size=args.rerank_batch_size,
+    )
 
     # Step 5: Load rag-mini-bioasq corpus and distractors
     passage_lookup, all_passage_ids = load_ragmini_corpus()
@@ -382,6 +386,12 @@ def parse_args():
     )
     g.add_argument("--embed_model", default="mixedbread-ai/mxbai-embed-large-v1")
     g.add_argument("--reranker", default="../model/bge-reranker-large")
+    g.add_argument(
+        "--rerank_batch_size",
+        type=int,
+        default=128,
+        help="Reranker batch size (128 = FlagReranker default; lower it if the GPU runs out of memory)",
+    )
     g.add_argument("--device", default="cuda")
 
     p.add_argument(
