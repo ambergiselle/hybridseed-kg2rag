@@ -206,6 +206,7 @@ def process_sample(args, sample, kg, reranker, passage_lookup, all_passage_ids):
         qid=sample["id"],
         alpha=args.alpha,
         rrf_k=args.rrf_k,
+        reranker=reranker,  # used by --retriever fuse_rerank only
     )
     seed_doc_keys = ordered_unique_doc_keys(retriever.retrieve(question))
 

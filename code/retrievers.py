@@ -12,6 +12,9 @@ Available retrievers (select with ``--retriever``):
                   score = alpha * dense + (1 - alpha) * bm25.
     rrf           Reciprocal Rank Fusion of dense and BM25 rankings
                   (proposed method -- see ``RRFRetriever``).
+    fuse_rerank   Union of dense top-k and BM25 top-k, re-scored by the cross-encoder
+                  reranker (bge-reranker-large); top-k by reranker score
+                  (see ``FuseRerankRetriever``). Dev experiment.
 
 ``dense`` and ``bm25`` are the alpha=1.0 and alpha=0.0 special cases of
 ``hybrid_alpha``, so they reproduce earlier runs made with ``--alpha 1.0`` and
@@ -26,7 +29,7 @@ from llama_index.core.retrievers import BaseRetriever, VectorIndexRetriever
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 from rank_bm25 import BM25Okapi
 
-RETRIEVER_CHOICES = ("dense", "bm25", "hybrid_alpha", "rrf")
+RETRIEVER_CHOICES = ("dense", "bm25", "hybrid_alpha", "rrf", "fuse_rerank")
 
 
 def tokenize(text: str) -> List[str]:
@@ -164,6 +167,45 @@ class RRFRetriever(_DenseAndBM25Base):
         return self._top_k(rrf)
 
 
+class FuseRerankRetriever(_DenseAndBM25Base):
+    """Candidates = dense top-k  U  BM25 top-k (each exactly as the ``dense`` / ``bm25``
+    retrievers rank them, same tie-break), then every candidate is scored by the
+    cross-encoder ``reranker`` on (query, chunk text) and the top-k by reranker score
+    are the seeds; equal scores are ordered by ``tie_break_key``.
+
+    ``node.score`` is the raw reranker score (a logit, roughly -10..10), not a
+    similarity in [0, 1] like the other retrievers' scores."""
+
+    def __init__(self, index, doc_chunks, top_k, reranker, qid=""):
+        super().__init__(index, doc_chunks, top_k, qid=qid)
+        self.reranker = reranker
+
+    def candidates(self, query_str: str) -> List[TextNode]:
+        """Union of the dense and BM25 top-k (dense order first, then new BM25 chunks)."""
+        dense = self._top_k(min_max_normalize(self.dense_scores(query_str)))
+        bm25 = self._top_k(min_max_normalize(self.bm25_scores(query_str)))
+        seen, union = set(), []
+        for n in dense + bm25:
+            if n.node.id_ not in seen:
+                seen.add(n.node.id_)
+                union.append(n.node)
+        return union
+
+    def _retrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
+        q = query_bundle.query_str
+        cands = self.candidates(q)
+        if not cands:
+            return []
+        scores = self.reranker.compute_score([(q, node.text) for node in cands])
+        if not isinstance(scores, list):  # FlagReranker returns a float for a single pair
+            scores = [scores]
+        ranked = sorted(
+            range(len(cands)),
+            key=lambda i: (-scores[i], tie_break_key(self.qid, cands[i].id_)),
+        )
+        return [NodeWithScore(node=cands[i], score=float(scores[i])) for i in ranked[: self.top_k]]
+
+
 def build_retriever(
     name: str,
     index,
@@ -173,8 +215,10 @@ def build_retriever(
     qid,
     alpha: float = 0.5,
     rrf_k: int = 60,
+    reranker=None,
 ) -> BaseRetriever:
-    """``qid`` (the question ID) seeds the deterministic tie-breaker in every top-k."""
+    """``qid`` (the question ID) seeds the deterministic tie-breaker in every top-k.
+    ``reranker`` (a FlagReranker) is required for ``fuse_rerank`` only."""
     if name == "dense":
         return HybridAlphaRetriever(index, doc_chunks, top_k, alpha=1.0, qid=qid)
     if name == "bm25":
@@ -183,4 +227,8 @@ def build_retriever(
         return HybridAlphaRetriever(index, doc_chunks, top_k, alpha=alpha, qid=qid)
     if name == "rrf":
         return RRFRetriever(index, doc_chunks, top_k, k=rrf_k, qid=qid)
+    if name == "fuse_rerank":
+        if reranker is None:
+            raise ValueError("fuse_rerank needs a reranker")
+        return FuseRerankRetriever(index, doc_chunks, top_k, reranker=reranker, qid=qid)
     raise ValueError(f"Unknown retriever: {name}. Choose from {RETRIEVER_CHOICES}.")
