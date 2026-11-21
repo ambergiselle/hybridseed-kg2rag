@@ -32,7 +32,9 @@ norm = lambda s: re.sub(r"\s+", " ", s).strip()
 
 
 def pairs(doc):
-    return [(a.text, norm(a._.long_form.text).lower()) for a in doc._.abbreviations]
+    """(short, long) pairs; handles Spans and the make_serializable dicts (needed for n_process > 1)."""
+    return [(a["short_text"], norm(a["long_text"]).lower()) if isinstance(a, dict)
+            else (a.text, norm(a._.long_form.text).lower()) for a in doc._.abbreviations]
 
 
 def main():
@@ -49,7 +51,7 @@ def main():
     full = spacy.load("en_core_sci_sm")
     full.add_pipe("abbreviation_detector")
     fast = spacy.load("en_core_sci_sm", exclude=["tok2vec", "tagger", "attribute_ruler", "lemmatizer", "parser", "ner"])
-    fast.add_pipe("abbreviation_detector")
+    fast.add_pipe("abbreviation_detector", config={"make_serializable": True})
     stage(f"scispaCy {scispacy.__version__}, spaCy {spacy.__version__}; fast pipe {fast.pipe_names}")
 
     dev = json.load(open(a.dev))
