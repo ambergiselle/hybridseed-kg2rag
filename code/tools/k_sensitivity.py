@@ -40,6 +40,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""  # CPU only
 sys.path.insert(0, os.getcwd())
@@ -63,6 +64,10 @@ BAR = ('"A method earns an answer-level run at a given k only if, on Setting B, 
        'on answer-bearing Hit@k by >= 3 points with gains > losses."')
 STUB = ("# Seed-level k-sensitivity (dev, 200 questions)\n\n"
         f"**Pre-declared bar (written before computing anything):** {BAR}\n\n")
+def stage(msg):
+    print(f"[{time.strftime('%F %T')}] {msg}", flush=True)
+
+
 NAME = {"dense": "dense", "bm25": "BM25", "rrf": "RRF (k=60)", "dat": "DAT-select", "oracle": "oracle dense|BM25"}
 
 
@@ -88,7 +93,10 @@ def derive(dev, saved_dir, step1):
     from kg_rag_distractor import bioasq_candidates, build_chunks, load_ragmini_corpus, ordered_unique_doc_keys
     from retrievers import build_retriever
 
+    from tqdm import tqdm
+    stage("loading mxbai-embed-large-v1 on CPU")
     Settings.embed_model = HuggingFaceEmbedding(model_name="mixedbread-ai/mxbai-embed-large-v1", device="cpu")
+    stage("loading rag-mini-bioasq corpus")
     lookup, all_ids = load_ragmini_corpus()
     chunks, check = {}, {}
     for key, cfg in SETTINGS.items():
@@ -96,7 +104,8 @@ def derive(dev, saved_dir, step1):
         saved_docs = {r: json.load(open(f"{saved_dir}/dev_plain_{r}{cfg['saved_tag']}.json"))["seed_docs"] for r in BASE}
         chunks[key] = {r: {} for r in BASE}
         check[key] = {r: dict(docs=0, chunks=0 if step1 else None) for r in BASE}
-        for i, q in enumerate(dev):
+        stage(f"setting {key}: re-deriving dense / bm25 / rrf top-10 ({cfg['distractors']})")
+        for q in tqdm(dev, desc=f"setting {key} pools", mininterval=10, file=sys.stdout):
             qid = str(q["id"])
             _, dc, _, _ = build_chunks(bioasq_candidates(q, lookup, all_ids, 15, saved=saved), {})
             idx = VectorStoreIndex(dc, show_progress=False)
@@ -106,9 +115,8 @@ def derive(dev, saved_dir, step1):
                 check[key][r]["docs"] += ordered_unique_doc_keys(seeds) == saved_docs[r][qid]
                 if step1:
                     check[key][r]["chunks"] += chunks[key][r][qid] == step1[key]["chunks"][STEP1_NAME[r]][qid]
-            if (i + 1) % 50 == 0:
-                print(f"  {key}: {i + 1}/200", flush=True)
-        print(key, "top-10 matches vs saved:", check[key], flush=True)
+        for r in BASE:
+            stage(f"setting {key} / {r}: top-10 vs saved: {check[key][r]}")
     return chunks, check
 
 
@@ -158,6 +166,7 @@ def main():
     dat_agree = sum(dat[q] == re_dat[q] for q in qids)
     n_switch = sum(dat[q] == "bm25" for q in qids)
 
+    stage(f"DAT-select (B): {n_switch}/200 switched to BM25, {dat_agree}/200 agree with judge + rule")
     chunks, check = derive(dev, a.saved_dir, step1)
     chunks["B"]["dat"] = {q: chunks["B"][dat[q]][q] for q in qids}
 
@@ -185,6 +194,8 @@ def main():
                                n_gold=sum(P[q]["n_gold"] for q in qids) / len(qids),
                                n_ab=sum(P[q]["n_ab"] for q in q_ab) / len(q_ab))
                 agg[key][m][k] = row
+                stage(f"setting {key} / {m} / k={k}: Hit_ab {row['hit_ab']:.3f}"
+                      + (f" MRR {row['mrr']:.3f}" if 'mrr' in row else '') + f" +{row['gain']} -{row['loss']}")
         for r in BASE:
             if check[key][r]["docs"] != 200 or check[key][r]["chunks"] not in (None, 200):
                 fails.append(f"{key} {r} top-10 match {check[key][r]}")
