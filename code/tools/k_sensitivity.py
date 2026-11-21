@@ -9,7 +9,7 @@ For Setting B (hard distractors, primary) and Setting A (random distractors), pe
   - re-derives the dense / BM25 / RRF (k=60) seed rankings with build_retriever, exactly as the
     pipeline does (pool de-duplicated by chunk id, min-rank ties, MD5(qid + chunk_id)
     tie-break; RRF fuses the FULL dense and BM25 rankings and then cuts, so every top-k is a
-    prefix of the top-10). mxbai-embed-large-v1 runs on CPU.
+    prefix of the top-10). mxbai-embed-large-v1 runs on --device (cpu default, or cuda; no LLM, no vLLM).
   - checks the top-10 against the saved dev seed_docs (dev_plain_{r}[_hardB].json) and, when
     present, against the saved top-10 seed chunks of tools/kgseed_step1.py (step1_seeds.json)
   - DAT-select (Setting B only; no dev judge decisions exist for Setting A): the saved
@@ -42,7 +42,6 @@ import subprocess
 import sys
 import time
 
-os.environ["CUDA_VISIBLE_DEVICES"] = ""  # CPU only
 sys.path.insert(0, os.getcwd())
 logging.disable(logging.WARNING)
 
@@ -87,15 +86,18 @@ def doc_list(chunk_ids):
     return out
 
 
-def derive(dev, saved_dir, step1):
+def derive(dev, saved_dir, step1, device):
     from llama_index.core import Settings, VectorStoreIndex
     from llama_index.embeddings.huggingface import HuggingFaceEmbedding
     from kg_rag_distractor import bioasq_candidates, build_chunks, load_ragmini_corpus, ordered_unique_doc_keys
     from retrievers import build_retriever
 
     from tqdm import tqdm
-    stage("loading mxbai-embed-large-v1 on CPU")
-    Settings.embed_model = HuggingFaceEmbedding(model_name="mixedbread-ai/mxbai-embed-large-v1", device="cpu")
+    import torch
+    if device == "cuda" and not torch.cuda.is_available():
+        sys.exit("--device cuda but CUDA is not available")
+    stage(f"loading mxbai-embed-large-v1 on {device}")
+    Settings.embed_model = HuggingFaceEmbedding(model_name="mixedbread-ai/mxbai-embed-large-v1", device=device)
     stage("loading rag-mini-bioasq corpus")
     lookup, all_ids = load_ragmini_corpus()
     chunks, check = {}, {}
@@ -138,7 +140,10 @@ def main():
     p.add_argument("--dat_choice", default="../output/bioasq/datselect/dev_hardB_datselect_plain.json")
     p.add_argument("--dat_judge", default="../output/bioasq/datselect/judge_scores_dev.json")
     p.add_argument("--step1_seeds", default="../output/bioasq/kgseed/step1_seeds.json")
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="mxbai device only")
     a = p.parse_args()
+    if a.device == "cpu":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""  # before torch is imported (in derive)
     md, js = f"{a.out_dir}/k_sensitivity_dev.md", f"{a.out_dir}/k_sensitivity_dev_perq.json"
     if os.path.exists(js):
         sys.exit(f"refusing to overwrite {js}")
@@ -167,7 +172,7 @@ def main():
     n_switch = sum(dat[q] == "bm25" for q in qids)
 
     stage(f"DAT-select (B): {n_switch}/200 switched to BM25, {dat_agree}/200 agree with judge + rule")
-    chunks, check = derive(dev, a.saved_dir, step1)
+    chunks, check = derive(dev, a.saved_dir, step1, a.device)
     chunks["B"]["dat"] = {q: chunks["B"][dat[q]][q] for q in qids}
 
     per, agg, fails = {}, {}, []
@@ -214,7 +219,7 @@ def main():
 
     # ------------------------------------------------------------------ report
     L = [f"Code: `code/tools/k_sensitivity.py` at commit `{commit}` (branch feat/k-sensitivity, from 52a0132). "
-         "CPU only, no LLM: dense/BM25/RRF re-derived with `build_retriever` (mxbai-embed-large-v1 on CPU); "
+         f"No LLM / vLLM: dense/BM25/RRF re-derived with `build_retriever` (mxbai-embed-large-v1 on {a.device}); "
          "DAT-select uses the saved dev decisions (judge not re-run).", "",
          "## Verification", ""]
     for key in SETTINGS:
