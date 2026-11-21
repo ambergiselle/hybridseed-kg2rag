@@ -150,7 +150,8 @@ def main():
     step1 = json.load(open(a.step1_seeds)) if os.path.exists(a.step1_seeds) else None
 
     # DAT-select decisions (Setting B), cross-checked against the cached judge scores + rule
-    from tools.dat_select import choose
+    sys.path.insert(0, here)  # code/tools (an installed `tools` package shadows it as a package)
+    from dat_select import choose
     dat = json.load(open(a.dat_choice))["choice"]
     judge = json.load(open(a.dat_judge))["scores"]
     re_dat = {q: "dense" if judge[q]["dense"] is None else choose(judge[q]["dense"], judge[q]["bm25"]) for q in qids}
