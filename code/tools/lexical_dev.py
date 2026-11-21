@@ -213,7 +213,7 @@ def stage(msg):
 
 
 # ------------------------------------------------------------------ closed Setting B pools
-def run_closed(dev, embed_model, splade, s2l, l2s, step1):
+def run_closed(dev, embed_model, splade, s2l, l2s, step1, saved_dir):
     from llama_index.core import Settings, VectorStoreIndex
     from tqdm import tqdm
     from kg_rag_distractor import bioasq_candidates, build_chunks, load_ragmini_corpus, ordered_unique_doc_keys
@@ -221,7 +221,7 @@ def run_closed(dev, embed_model, splade, s2l, l2s, step1):
     Settings.embed_model = embed_model
     lookup, all_ids = load_ragmini_corpus()
     dist = json.load(open(f"{D}/distractors_hard15.json"))
-    saved = {r: json.load(open(f"../output/bioasq/thesis2/dev_plain_{r}_hardB.json"))["seed_docs"]
+    saved = {r: json.load(open(f"{saved_dir}/dev_plain_{r}_hardB.json"))["seed_docs"]
              for r in ("dense", "bm25", "rrf")}
     pools, chk = {}, dict(saved_docs={r: 0 for r in saved}, step1_chunks={r: 0 for r in saved},
                           pipeline_lists={r: 0 for r in saved}, sparse_L0_top10=0)
@@ -331,6 +331,7 @@ def main():
     p.add_argument("--out_dir", default="../output/bioasq/lexical")
     p.add_argument("--open_dir", default="../output/bioasq/open")
     p.add_argument("--step1_seeds", default="../output/bioasq/kgseed/step1_seeds.json")
+    p.add_argument("--saved_dir", default="../output/bioasq/thesis2")
     a = p.parse_args()
     O = a.out_dir
     md, js = f"{O}/lexical_dev.md", f"{O}/lexical_dev_phase1_perq.json"
@@ -360,7 +361,7 @@ def main():
     splade = Splade()
 
     # ============================ closed
-    pools, cchk = run_closed(dev, embed, splade, s2l, l2s, step1)
+    pools, cchk = run_closed(dev, embed, splade, s2l, l2s, step1, a.saved_dir)
     C = {"dense": closed_metrics(closed_lists(pools, dev, "dense"), dev)}
     for m in ("L0", "L1", "S1"):
         C[m] = closed_metrics(closed_lists(pools, dev, m), dev)
