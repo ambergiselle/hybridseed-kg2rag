@@ -40,7 +40,9 @@ A = f"{M}/output/bioasq/embedders"
 RD = f"{A}/answers"
 REP = f"{A}/embedders_answers_dev.md"
 LEX, OPEN = f"{M}/output/bioasq/lexical", f"{M}/output/bioasq/open"
-HARD_KG, BASE_KG, OPEN_KG = (f"{M}/data/bioasq/kgs/{d}" for d in ("extract_subkgs_hard", "extract_subkgs", "extract_subkgs_open"))
+HARD_KG, BASE_KG, OPEN_KG, OPEN2_KG = (f"{M}/data/bioasq/kgs/{d}" for d in ("extract_subkgs_hard", "extract_subkgs", "extract_subkgs_open", "extract_subkgs_open2"))
+# extract_subkgs_open2 (user decision 2026-11-23): gold passages whose PMID doc file already exists in extract_subkgs_open
+# go to this NEW folder instead, so no existing KG file is ever edited; lookup order hard -> base -> open -> open2.
 ES = ("minilm", "bgesmall", "medcpt", "mxbai")
 ENAME = {"mxbai": "mxbai-embed-large-v1", "minilm": "all-MiniLM-L6-v2", "bgesmall": "bge-small-en-v1.5", "medcpt": "MedCPT"}
 ARMS = ("alone", "q1s")
@@ -181,15 +183,16 @@ def stage_seeds(a, dev, commit):
                 if os.path.exists(f"{OPEN_KG}/{dk}.json"):
                     coll.append(cid)
             else:
-                todo_g.append(dict(corpus_id=cid, doc_key=dk, chunk_key=md5_12(c["text"]), text=c["text"], dev_gold=cid[5:] in devkeys))
-                if os.path.exists(f"{OPEN_KG}/{dk}.json"):
-                    coll.append(cid)
+                kd = OPEN2_KG if os.path.exists(f"{OPEN_KG}/{dk}.json") else OPEN_KG
+                todo_g.append(dict(corpus_id=cid, doc_key=dk, chunk_key=md5_12(c["text"]), text=c["text"], dev_gold=cid[5:] in devkeys, kg_dir=kd))
         status[cid] = dict(src=src, doc_key=dk, key=hit[0] if hit else None, n_trip=len(hit[1]) if hit else None)
+        if src == "todo":
+            status[cid]["kg_dir"] = next((g["kg_dir"] for g in todo_g if g["corpus_id"] == cid), OPEN_KG)
     rid = lambda cid: int(cid.split("_", 1)[1])
     ws_bad = sum(lookup_hf[rid(c)].strip() != by_id[c]["text"] for c in todo_r)
     # one doc file per new gold passage group: a doc file may receive several new chunks, but only if it is new
     meta = dict(commit=commit, checks=chk, n_unique_open=len(uniqO), todo_ragmini=len(todo_r), todo_gold=len(todo_g),
-                todo_gold_dev=sum(g["dev_gold"] for g in todo_g), collisions=len(coll), ragmini_text_mismatch=ws_bad,
+                todo_gold_dev=sum(g["dev_gold"] for g in todo_g), todo_gold_open2=sum(g["kg_dir"] == OPEN2_KG for g in todo_g), collisions=len(coll), ragmini_text_mismatch=ws_bad,
                 src_counts={s: sum(v["src"] == s for v in status.values()) for s in ("hard", "base", "open_existing", "todo")},
                 mean_pool={e: float(np.mean([len(p) for p in poolsO[e].values()])) for e in ES})
     stage("seeds: " + json.dumps(meta))
@@ -212,16 +215,18 @@ def stage_extract_gold(a, dev, commit):
     from extract_kg_bioasq_kg64 import extract_triplets, load_existing  # unchanged (ce5ca3b)
 
     todo = json.load(open(f"{RD}/extract_gold_todo.json"))
-    new_docs = {g["doc_key"] for g in todo}
+    new_files = sorted({f"{g['kg_dir']}/{g['doc_key']}.json" for g in todo})
     done_before = json.load(open(f"{RD}/extract_gold_newfiles.json")) if os.path.exists(f"{RD}/extract_gold_newfiles.json") else None
-    if done_before is None:  # first attempt: every target doc file must be new
-        pre = [d for d in new_docs if os.path.exists(f"{OPEN_KG}/{d}.json")]
+    if done_before is None:  # first attempt: every target doc file must be new (and extract_subkgs_open2 a new folder)
+        pre = [f for f in new_files if os.path.exists(f)]
         if pre:
-            sys.exit(f"{len(pre)} target doc files already exist in {OPEN_KG}; refusing (new files only)")
-        json.dump(sorted(new_docs), open(f"{RD}/extract_gold_newfiles.json", "x"))
+            sys.exit(f"{len(pre)} target doc files already exist ({pre[:3]}); refusing (new files only)")
+        if any(g["kg_dir"] == OPEN2_KG for g in todo):
+            os.makedirs(OPEN2_KG)  # fails if it already exists
+        json.dump(new_files, open(f"{RD}/extract_gold_newfiles.json", "x"))
     else:  # retry attempt: only files this stage created may be touched
-        assert set(done_before) == new_docs
-    todo = [g for g in todo if g["chunk_key"] not in load_existing(OPEN_KG, g["doc_key"])]
+        assert done_before == new_files
+    todo = [g for g in todo if g["chunk_key"] not in load_existing(g["kg_dir"], g["doc_key"])]
     stage(f"gold passages to extract: {len(todo)} (texts from corpus.jsonl; new doc files only)")
     llm = OpenAILike(model="meta-llama/Llama-3.1-8B-Instruct", api_base="http://127.0.0.1:8000/v1", api_key="dummy",
                      is_chat_model=True, request_timeout=120, temperature=0.0, max_tokens=64)
@@ -237,9 +242,9 @@ def stage_extract_gold(a, dev, commit):
                 stage(f"Failed {g['doc_key']}/{g['chunk_key']}: {err}")
                 continue
             empty += not trip
-            cur = load_existing(OPEN_KG, g["doc_key"])
+            cur = load_existing(g["kg_dir"], g["doc_key"])
             cur[g["chunk_key"]] = trip
-            with open(f"{OPEN_KG}/{g['doc_key']}.json", "w") as f:
+            with open(f"{g['kg_dir']}/{g['doc_key']}.json", "w") as f:
                 json.dump(cur, f)
             done += 1
     stage(f"gold: extracted {done}, no triplets {empty}, failed {failed} in {(time.time() - t0) / 60:.1f} min")
@@ -255,12 +260,12 @@ def stage_coverage(a, dev, commit):
     corpus, _ = load_corpus(f"{OPEN}/corpus.jsonl")
     by_id = {c["id"]: c for c in corpus}
     raw = raw_keys(dev)
-    okg = KGFolder(OPEN_KG)
+    okg, okg2 = KGFolder(OPEN_KG), KGFolder(OPEN2_KG)
     st, kg, missing, new = P["status"], {}, [], {"ragmini": [0, 0], "gold": [0, 0]}
     folders = {"hard": KGFolder(HARD_KG), "base": KGFolder(BASE_KG), "open_existing": okg}
     for cid, s in st.items():
         if s["src"] == "todo":
-            hit = lookup(by_id[cid], s["doc_key"], okg, raw)
+            hit = lookup(by_id[cid], s["doc_key"], okg if s.get("kg_dir", OPEN_KG) == OPEN_KG else okg2, raw)
             if hit is None:
                 missing.append(cid)
                 continue
@@ -289,7 +294,8 @@ def stage_coverage(a, dev, commit):
          f"{m['src_counts']['open_existing']} in `extract_subkgs_open` (earlier open run), {m['src_counts']['todo']} with none.",
          f"- New in `extract_subkgs_open/` (new files only): rag-mini {new['ragmini'][0]} (extractor ce5ca3b, unchanged; {new['ragmini'][1]} empty), "
          f"gold {new['gold'][0]} (extract_triplets wrapper, corpus text; {new['gold'][1]} empty; {m['todo_gold_dev']} dev gold, "
-         f"{m['todo_gold'] - m['todo_gold_dev']} non-dev gold). Every pool passage now has an extraction record.", "",
+         f"{m['todo_gold'] - m['todo_gold_dev']} non-dev gold; {m['todo_gold_open2']} of them in the new folder `extract_subkgs_open2/` because their "
+         "PMID doc file already existed in `extract_subkgs_open/`, which is never edited). Every pool passage now has an extraction record.", "",
          "| Embedder | Arm | Setting B: seeds with triplets / 10 | open: seeds with triplets / 10, before → after | open: q with all 10 seeds covered | open pool: passages with triplets / q, before → after |",
          "|---|---|---|---|---|---|"]
     for e in ES:

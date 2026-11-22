@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Weak-embedder Phase 2 (EXPLORATORY): seeds (GPU, no vLLM) -> vLLM 0.72 -> KG-64 extraction of missing open-pool passages
-# into data/bioasq/kgs/extract_subkgs_open (new files only; rag-mini via the ce5ca3b extractor, gold via the wrapper; each
+# into data/bioasq/kgs/extract_subkgs_open (new files only; gold of PMIDs already filed there -> new extract_subkgs_open2; rag-mini via the ce5ca3b extractor, gold via the wrapper; each
 # twice so failed requests retry) -> coverage (before answers) -> 14 answer runs at PYTHONHASHSEED 0 (open: 4 embedders x 2
 # arms; Setting B: MiniLM, bge-small, MedCPT x 2 arms; mxbai Setting B reused from ctxfix) -> stop vLLM by its parent
 # `vllm serve` PID -> score (CPU). Dev only. Run:
@@ -25,8 +25,13 @@ if curl -sf localhost:8000/v1/models >/dev/null || [ -n "$(vllm_parents)" ]; the
 echo "[$(ts)] GPU before start: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader); compute apps: $(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)"
 NBEFORE=$(ls $OKG | wc -l); echo "[$(ts)] extract_subkgs_open files before: $NBEFORE"
 SNAP=$M/output/bioasq/embedders/extract_subkgs_open_before.md5
-[ -e $SNAP ] && { echo "[$(ts)] $SNAP exists; refusing"; exit 1; }
-( cd $OKG && ls | sort | xargs md5sum ) > $SNAP; echo "[$(ts)] md5 snapshot of the existing extract_subkgs_open files -> $SNAP"
+if [ -e $SNAP ]; then  # snapshot from an earlier attempt: must still describe the folder exactly
+  [ "$(wc -l < $SNAP)" -eq "$NBEFORE" ] && ( cd $OKG && md5sum -c --quiet $SNAP ) || { echo "[$(ts)] $SNAP does not match the folder; refusing"; exit 1; }
+  echo "[$(ts)] md5 snapshot $SNAP (earlier attempt) still matches all $NBEFORE files"
+else
+  ( cd $OKG && ls | sort | xargs md5sum ) > $SNAP; echo "[$(ts)] md5 snapshot of the existing extract_subkgs_open files -> $SNAP"
+fi
+[ -e $M/data/bioasq/kgs/extract_subkgs_open2 ] && { echo "[$(ts)] extract_subkgs_open2 already exists; refusing"; exit 1; }
 
 echo "[$(ts)] --- stage: seeds (GPU encoders; no vLLM) ---"
 $PY -u tools/embedders_answers.py --stage seeds || { echo "[$(ts)] seeds stage failed; not starting vLLM"; exit 1; }
@@ -66,7 +71,7 @@ echo "[$(ts)] --- stage: KG-64 extraction, gold (extract_triplets wrapper, corpu
 for attempt in 1 2; do
   $PY -u tools/embedders_answers.py --stage extract_gold || { echo "[$(ts)] gold extraction failed (attempt $attempt)"; exit 1; }
 done
-echo "[$(ts)] extract_subkgs_open files: $NBEFORE before, $(ls $OKG | wc -l) after"
+echo "[$(ts)] extract_subkgs_open files: $NBEFORE before, $(ls $OKG | wc -l) after; extract_subkgs_open2 (new): $(ls $M/data/bioasq/kgs/extract_subkgs_open2 2>/dev/null | wc -l) files"
 ( cd $OKG && md5sum -c --quiet $SNAP ) && echo "[$(ts)] all pre-existing extract_subkgs_open files unchanged" || { echo "[$(ts)] a pre-existing KG file changed; stopping"; exit 1; }
 
 echo "[$(ts)] --- stage: coverage (before answers) ---"
