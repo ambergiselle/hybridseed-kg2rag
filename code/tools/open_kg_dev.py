@@ -186,12 +186,13 @@ def stage_pool(a, dev, commit):
     from kg_rag_distractor import load_ragmini_corpus
     lookup_hf, _ = load_ragmini_corpus()
     rid = lambda i: int(ids[i].split("_", 1)[1])
-    text_mismatch = sum(lookup_hf[rid(i)] != corpus[i]["text"] for i in todo_r)
+    text_mismatch = sum(lookup_hf[rid(i)].strip() != corpus[i]["text"] for i in todo_r)  # corpus.jsonl stores stripped text
+    text_ws_only = sum(lookup_hf[rid(i)] != corpus[i]["text"] for i in todo_r) - text_mismatch
     kq = min(range(len(dev)), key=lambda j: (len(dev[j]["snippets"]), j))  # the extractor's carrier question
     dist = {str(dev[kq]["id"]): [rid(i) for i in todo_r]}
     meta = dict(commit=commit, depth=DEPTH, checks=chk, n_unique=len(uniq), mean_pool=float(np.mean([len(p) for p in pools.values()])),
                 todo_ragmini=len(todo_r), todo_gold=len(todo_g), todo_gold_dev=sum(g["dev_gold"] for g in todo_g),
-                ragmini_text_mismatch=text_mismatch, carrier=dict(index=kq, qid=str(dev[kq]["id"]), n_snippets=len(dev[kq]["snippets"])),
+                ragmini_text_mismatch=text_mismatch, ragmini_text_ws_only=text_ws_only, carrier=dict(index=kq, qid=str(dev[kq]["id"]), n_snippets=len(dev[kq]["snippets"])),
                 src_counts={s: sum(v["src"] == s for v in status.values()) for s in ("hard", "base", "todo")})
     stage(f"pool: {json.dumps(meta)}")
     if text_mismatch:
@@ -295,6 +296,8 @@ def stage_coverage(a, dev, commit):
          f"- By-product: the extractor's carrier question (dev index {P['meta']['carrier']['index']}, {P['meta']['carrier']['n_snippets']} gold snippet(s)) "
          f"had its gold snippets extracted again into the new folder: {n_bp} chunk(s), identical to `extract_subkgs_hard` for {same}; not used "
          "(the hard-folder record takes precedence).",
+         f"- rag-mini texts: the extractor reads the HF passage; it equals the corpus.jsonl text the runs use after stripping for all "
+         f"{P['meta']['todo_ragmini']} extracted passages ({P['meta'].get('ragmini_text_ws_only', 0)} differ only by surrounding whitespace, which corpus.jsonl strips).",
          "- Every pool passage now has an extraction record (possibly empty).", "",
          "| Seeds | Setting B: seed chunks with triplets / 10 | open: seeds with triplets / 10, before → after extraction | open: q with all 10 seeds with triplets | open pool: passages with triplets / q, before → after |",
          "|---|---|---|---|---|"]
