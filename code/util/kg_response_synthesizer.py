@@ -615,5 +615,6 @@ class CompactAndRefine(Refine):
         max_prompt = get_biggest_prompt([text_qa_template, refine_template])
         res =  self._prompt_helper.repack(max_prompt, text_chunks)
         if len(res)>1:
-            print(f'prompt repack oversize: {len(res)}')
+            # fix/context-window: a split would answer part of the context with the default refine prompt
+            raise RuntimeError(f'prompt repack oversize: {len(res)} parts; the context does not fit the reader prompt budget')
         return res

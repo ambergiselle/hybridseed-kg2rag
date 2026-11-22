@@ -75,8 +75,17 @@ QA_PROMPT = (
 # Setup functions
 
 
+# Prompt budget of the reader (fix/context-window). vLLM serves --max-model-len 8192 = prompt + max_tokens; the
+# prompt helper reserves num_output (= max_tokens) itself but not the Llama-3.1 chat-template wrapper, so keep a
+# 64-token margin. Without this, OpenAILike's default context_window (3900, counted with tiktoken) made
+# CompactAndRefine split long contexts and answer the tail with llama_index's default refine prompt.
+CONTEXT_WINDOW = 8192 - 64
+
+
 def init_models(args):
     """Configure the LLM and the embedding model."""
+    from transformers import AutoTokenizer
+
     Settings.llm = OpenAILike(
         model=args.llm_model,
         api_base=args.llm_api_base,
@@ -85,7 +94,11 @@ def init_models(args):
         request_timeout=args.llm_timeout,
         temperature=0.0,
         max_tokens=args.max_tokens,
+        context_window=CONTEXT_WINDOW,
     )
+    # Count prompt tokens with the reader's own tokenizer (llama_index's PromptHelper uses Settings.tokenizer).
+    llama_tok = AutoTokenizer.from_pretrained(args.llm_model)
+    Settings.tokenizer = lambda text: llama_tok.encode(text, add_special_tokens=False)
     Settings.embed_model = HuggingFaceEmbedding(
         model_name=args.embed_model, device=args.device
     )
