@@ -28,6 +28,11 @@ Seed metrics (seeds stage, appended before any answer run): Setting B doc-level 
 Scoring: strict SAcc / LAcc / ROUGE-2 = evaluate.py; normalised SAcc = normalised_sacc.py (c0d9ce8).
   Holm family = 12 tests: per context McNemar exact on strict / normalised SAcc / LAcc, and paired Wilcoxon
   signed-rank on per-question ROUGE-2 (questions where both arms have a justification).
+Hash seed (protocol amendment 2026-11-22): KG2RAG context selection depends on PYTHONHASHSEED (set iteration in
+  the KG postprocessors), so the answers stage requires it set and records it (file name _h<seed>, meta, info,
+  log lines). KG mode: both arms under seeds 0-4, seed 0 = the primary / Holm-family comparison; plain mode at
+  seed 0, its dense run must still equal the saved plain run 200/200. The score stage also writes the
+  "Hash-seed non-determinism in KG2RAG mode" section (diagnostics in <run_dir>/hashseed_diag/).
 Never overwrites: refuses existing seeds / run / perq files; a leftover .partial stops a run.
 """
 import argparse
@@ -54,8 +59,12 @@ BAR_LINE = ('**Pre-declared bar (written before running anything):** "Primary: d
             'answer comparisons. Seed metrics reported in full."')
 
 
+def hashseed():
+    return os.environ.get("PYTHONHASHSEED", "unset")
+
+
 def stage(msg):
-    print(f"[{time.strftime('%F %T')}] {msg}", flush=True)
+    print(f"[{time.strftime('%F %T')}] [PYTHONHASHSEED={hashseed()}] {msg}", flush=True)
 
 
 def git_commit(here):
@@ -256,9 +265,13 @@ def stage_answers(a, dev, commit):
     import kg_rag_distractor as K
 
     run = RUNS[a.run]
-    path = f"{a.run_dir}/{a.run}.json"
+    hs = hashseed()
+    if not hs.isdigit():
+        sys.exit("set PYTHONHASHSEED to an integer (KG2RAG context selection depends on it)")
+    name = f"{a.run}_h{hs}"
+    path = f"{a.run_dir}/{name}.json"
     if os.path.exists(path):
-        stage(f"SKIP {a.run} (exists)")
+        stage(f"SKIP {name} (exists)")
         return
     if os.path.exists(path + ".partial"):
         sys.exit(f"{path}.partial exists from an earlier attempt; inspect it, then move it away")
@@ -267,7 +280,7 @@ def stage_answers(a, dev, commit):
                            embed_model="mixedbread-ai/mxbai-embed-large-v1", device="cuda", retriever=run["retr"], top_k=10,
                            alpha=0.5, rrf_k=60, use_tpt=False, no_kg=run["mode"] == "plain", expansion="entity+siblings",
                            n_distractors=15, checkpoint_every=20, result_path=path, rerank_batch_size=a.rerank_bs)
-    stage(f"START {a.run} mode={run['mode']} retriever={run['retr']} RERANK_BS={a.rerank_bs} kg={a.kg_dir} -> {path}")
+    stage(f"START {name} mode={run['mode']} retriever={run['retr']} RERANK_BS={a.rerank_bs} kg={a.kg_dir} -> {path}")
     K.init_models(args)
     kg = K.read_kg(a.kg_dir)
     reranker = FlagReranker(model_name_or_path=a.reranker, device="cuda", batch_size=a.rerank_bs)
@@ -283,40 +296,43 @@ def stage_answers(a, dev, commit):
     K.build_retriever = build
     t0 = time.time()
     pred = K.predict(args, dev, kg, reranker, lookup, all_ids)
+    pred["meta"] = dict(pythonhashseed=int(hs), run=a.run, commit=commit, rerank_bs=a.rerank_bs, kg_dir=a.kg_dir)
     K.write_json(pred, path)
     arm = "dense" if run["retr"] == "dense" else "q1s"
     same_seeds = sum(pred["seed_docs"][str(q["id"])] == doc_list([c for c, _ in S["lists"][arm][str(q["id"])]]) for q in dev)
     empty = sum(not v for v in pred["answer"].values())
-    info = dict(run=a.run, commit=commit, rerank_bs=a.rerank_bs, seconds=round(time.time() - t0), seeds_match=same_seeds, empty=empty)
+    info = dict(run=a.run, name=name, pythonhashseed=int(hs), commit=commit, rerank_bs=a.rerank_bs, seconds=round(time.time() - t0), seeds_match=same_seeds, empty=empty)
     if "saved" in run:
         sv = json.load(open(f"{a.saved_dir}/{run['saved']}"))
         info["identical_answers"] = sum(pred["answer"][str(q["id"])] == sv["answer"][str(q["id"])] for q in dev)
         info["identical_sp"] = sum(pred["sp"][str(q["id"])] == sv["sp"][str(q["id"])] for q in dev)
-    json.dump(info, open(f"{a.run_dir}/{a.run}.info.json", "x"))
-    stage(f"DONE {a.run}: {info}")
+    json.dump(info, open(f"{a.run_dir}/{name}.info.json", "x"))
+    stage(f"DONE {name}: {info}")
     if same_seeds != 200:
         sys.exit(3)
-    if info.get("identical_answers", 200) != 200:
-        stage(f"wrapper check FAILED for {a.run}: {info['identical_answers']}/200 identical answers; stopping")
+    if run["mode"] == "plain" and info.get("identical_answers", 200) != 200:  # KG mode depends on the hash seed
+        stage(f"wrapper check FAILED for {name}: {info['identical_answers']}/200 identical answers; stopping")
         sys.exit(4)
 
 
 # ------------------------------------------------------------------ stage: score
 def stage_score(a, dev, commit):
+    import statistics as st
     from scipy.stats import binomtest, wilcoxon
     from normalised_sacc import sacc_normalised
     md = a.report
     rep = open(md).read()
-    if "## Seed metrics" not in rep or "## Answer-level results" in rep:
-        sys.exit(f"{md}: seed section must be present and results absent")
+    if "## Seed metrics" not in rep or "## Answer-level results" in rep or "Protocol amendment" not in rep:
+        sys.exit(f"{md}: seed section and protocol amendment must be present and results absent")
     gold = {str(q["id"]): q for q in dev}
     qids = list(gold)
-    info = {r: json.load(open(f"{a.run_dir}/{r}.info.json")) for r in RUNS}
-    CTX = [("B_kg", "Setting B, KG2RAG mode (KG-64 entity+siblings) — PRIMARY", f"{a.saved_dir}/dev_kg_dense_hardB_entsib.json",
-            f"{a.run_dir}/B_kg_q1s.json"),
-           ("B_plain", "Setting B, plain mode", f"{a.saved_dir}/dev_plain_dense_hardB.json", f"{a.run_dir}/B_plain_q1s.json"),
-           ("open_plain", "Open retrieval, plain mode (reused from open_answer_dev)", f"{a.ans_dir}/dense.json",
-            f"{a.ans_dir}/rrf_Q1s.json")]
+    HS = (0, 1, 2, 3, 4)
+    names = [f"B_kg_{arm}_h{h}" for h in HS for arm in ("dense", "q1s")] + ["B_plain_dense_h0", "B_plain_q1s_h0"]
+    info = {n: json.load(open(f"{a.run_dir}/{n}.info.json")) for n in names}
+    for n in names:
+        meta = json.load(open(f"{a.run_dir}/{n}.json"))["meta"]
+        if meta["pythonhashseed"] != int(n.rsplit("_h", 1)[1]):
+            sys.exit(f"{n}: recorded hash seed {meta['pythonhashseed']} does not match the file name")
 
     def per_q(path):
         pred = json.load(open(path))["answer"]
@@ -329,67 +345,146 @@ def stage_score(a, dev, commit):
             out[q] = dict(s=s, n=sacc_normalised(ents, gold[q]["exact_answer"]), l=l, r=r, empty=not pred[q])
         return out
 
+    def mean_of(pq, key):
+        xs = [pq[q][key] for q in qids if pq[q][key] is not None]
+        return sum(xs) / len(xs), len(xs)
+
+    def mcnemar(d, m, key):
+        ao = sum(m[q][key] and not d[q][key] for q in qids)
+        do = sum(d[q][key] and not m[q][key] for q in qids)
+        return ao, do, (binomtest(min(ao, do), ao + do, 0.5).pvalue if ao + do else 1.0)
+
+    KG = {h: {arm: per_q(f"{a.run_dir}/B_kg_{arm}_h{h}.json") for arm in ("dense", "q1s")} for h in HS}
+    CTX = [("B_kg", "Setting B, KG2RAG mode (KG-64 entity+siblings), PYTHONHASHSEED = 0 — PRIMARY",
+            f"{a.run_dir}/B_kg_dense_h0.json", f"{a.run_dir}/B_kg_q1s_h0.json"),
+           ("B_plain", "Setting B, plain mode (PYTHONHASHSEED = 0)", f"{a.saved_dir}/dev_plain_dense_hardB.json",
+            f"{a.run_dir}/B_plain_q1s_h0.json"),
+           ("open_plain", "Open retrieval, plain mode (reused from open_answer_dev)", f"{a.ans_dir}/dense.json",
+            f"{a.ans_dir}/rrf_Q1s.json")]
     R, tests = {}, []
     for c, _, dpath, apath in CTX:
         R[c] = {"dense": per_q(dpath), "q1s": per_q(apath)}
         d, m = R[c]["dense"], R[c]["q1s"]
         for key in ("s", "n", "l"):
-            ao = sum(m[q][key] and not d[q][key] for q in qids)
-            do = sum(d[q][key] and not m[q][key] for q in qids)
-            p = binomtest(min(ao, do), ao + do, 0.5).pvalue if ao + do else 1.0
+            ao, do, p = mcnemar(d, m, key)
             tests.append(dict(ctx=c, metric=key, a_only=ao, d_only=do, p=p))
         both = [q for q in qids if d[q]["r"] is not None and m[q]["r"] is not None]
         diff = [m[q]["r"] - d[q]["r"] for q in both]
-        ao, do = sum(x > 0 for x in diff), sum(x < 0 for x in diff)
-        p = wilcoxon(diff).pvalue if any(diff) else 1.0
-        tests.append(dict(ctx=c, metric="r", a_only=ao, d_only=do, p=float(p), n_pairs=len(both)))
+        p = float(wilcoxon(diff).pvalue) if any(diff) else 1.0
+        tests.append(dict(ctx=c, metric="r", a_only=sum(x > 0 for x in diff), d_only=sum(x < 0 for x in diff), p=p, n_pairs=len(both)))
     order = sorted(range(len(tests)), key=lambda i: tests[i]["p"])
     run_max = 0.0
     for rank, i in enumerate(order):
         run_max = max(run_max, min(1.0, (len(tests) - rank) * tests[i]["p"]))
         tests[i]["holm"] = run_max
 
-    def mean(c, arm, key):
-        xs = [R[c][arm][q][key] for q in qids if R[c][arm][q][key] is not None]
-        return sum(xs) / len(xs), len(xs)
-
     MET = {"s": "strict SAcc", "n": "normalised SAcc", "l": "LAcc", "r": "ROUGE-2 F1"}
+    seeds_commit = json.load(open(f"{a.run_dir}/seeds.json"))["meta"]["commit"]
     L = ["## Answer-level results", "",
-         f"Code: `code/tools/q1splade_full_dev.py` at commit `{commit}` (seeds stage `{json.load(open(f'{a.run_dir}/seeds.json'))['meta']['commit']}`). "
-         "Reader: frozen pipeline (Llama-3.1-8B-Instruct via vLLM 0.72, temperature 0, max_tokens 256, QA_PROMPT, bge-reranker-large "
-         "with RERANK_BS as listed). 200 dev questions.", "",
+         f"Code: `code/tools/q1splade_full_dev.py` at commit `{commit}` (seeds stage `{seeds_commit}`). Reader: frozen pipeline "
+         "(52a0132; Llama-3.1-8B-Instruct via vLLM 0.72, temperature 0, max_tokens 256, QA_PROMPT, bge-reranker-large). "
+         "200 dev questions. The hash seed is in each file name (`_h<seed>`), in its `meta.pythonhashseed` and in its `.info.json`.", "",
          "### Checks", ""]
-    for r in RUNS:
-        i = info[r]
-        s = (f"- `{r}`: RERANK_BS {i['rerank_bs']}, {i['seconds']} s, seed docs = seeds stage {i['seeds_match']}/200, empty answers {i['empty']}")
+    for n in names:
+        i = info[n]
+        s = (f"- `{n}`: PYTHONHASHSEED {i['pythonhashseed']}, RERANK_BS {i['rerank_bs']}, {i['seconds']} s, "
+             f"seed docs = seeds stage {i['seeds_match']}/200, empty answers {i['empty']}")
         if "identical_answers" in i:
-            s += (f"; wrapper vs saved `{RUNS[r]['saved']}`: identical answer text {i['identical_answers']}/200, "
+            s += (f"; vs saved `{RUNS[i['run']]['saved']}`: identical answers {i['identical_answers']}/200, "
                   f"identical supporting chunks {i['identical_sp']}/200")
+            s += " (wrapper check, must be 200/200)" if i["run"].startswith("B_plain") else " (for the record; KG mode depends on the hash seed)"
         L.append(s + ".")
-    L.append("- Open plain: `dense.json` / `rrf_Q1s.json` from open_answer_dev (answers at ca16640; see open_answer_dev.md), not rerun.")
-    L.append("")
+    L += ["- Open plain: `dense.json` / `rrf_Q1s.json` from open_answer_dev (ca16640), not rerun.", ""]
     for c, title, dpath, apath in CTX:
         L += [f"### {title}", "", f"dense = `{os.path.basename(dpath)}`, dense+Q1-SPLADE RRF = `{os.path.basename(apath)}`.", "",
               "| Seeds | Strict SAcc | Normalised SAcc | LAcc | ROUGE-2 F1 (n with justification) |", "|---|---|---|---|---|"]
-        for arm, name in (("dense", "dense"), ("q1s", "dense+Q1-SPLADE RRF")):
-            r_, nr = mean(c, arm, "r")
-            L.append(f"| {name} | {mean(c, arm, 's')[0]:.3f} | {mean(c, arm, 'n')[0]:.3f} | {mean(c, arm, 'l')[0]:.3f} | {r_:.3f} ({nr}) |")
+        for arm, nm in (("dense", "dense"), ("q1s", "dense+Q1-SPLADE RRF")):
+            r_, nr = mean_of(R[c][arm], "r")
+            L.append(f"| {nm} | {mean_of(R[c][arm], 's')[0]:.3f} | {mean_of(R[c][arm], 'n')[0]:.3f} | {mean_of(R[c][arm], 'l')[0]:.3f} | {r_:.3f} ({nr}) |")
         L += ["", "| Metric | Δ (points) | arm-only / dense-only | test | p | Holm p (12 tests) |", "|---|---|---|---|---|---|"]
         for t in [t for t in tests if t["ctx"] == c]:
-            dlt = 100 * (mean(c, "q1s", t["metric"])[0] - mean(c, "dense", t["metric"])[0])
+            dlt = 100 * (mean_of(R[c]["q1s"], t["metric"])[0] - mean_of(R[c]["dense"], t["metric"])[0])
             test = "McNemar exact" if t["metric"] != "r" else f"Wilcoxon ({t['n_pairs']} pairs)"
             L.append(f"| {MET[t['metric']]} | {dlt:+.1f} | {t['a_only']} / {t['d_only']} | {test} | {t['p']:.3f} | {t['holm']:.3f} |")
         L.append("")
+        if c == "B_kg":
+            L += ["#### Setting B KG2RAG mode across PYTHONHASHSEED 0–4", "",
+                  "Per seed: both arms run under the same hash seed. p = McNemar exact on strict SAcc for that seed, "
+                  "descriptive and unadjusted (only seed 0 is in the Holm family).", "",
+                  "| PYTHONHASHSEED | dense strict | Q1s strict | Δ strict | arm-only / dense-only | p | dense norm. | Q1s norm. | dense LAcc | Q1s LAcc | dense ROUGE-2 | Q1s ROUGE-2 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+            V = {k: {arm: [] for arm in ("dense", "q1s")} for k in "snlr"}
+            for h in HS:
+                d, m = KG[h]["dense"], KG[h]["q1s"]
+                for k in "snlr":
+                    for arm in ("dense", "q1s"):
+                        V[k][arm].append(mean_of(KG[h][arm], k)[0])
+                ao, do, p = mcnemar(d, m, "s")
+                L.append(f"| {h} | {V['s']['dense'][-1]:.3f} | {V['s']['q1s'][-1]:.3f} | {100 * (V['s']['q1s'][-1] - V['s']['dense'][-1]):+.1f} | "
+                         f"{ao} / {do} | {p:.3f} | {V['n']['dense'][-1]:.3f} | {V['n']['q1s'][-1]:.3f} | {V['l']['dense'][-1]:.3f} | "
+                         f"{V['l']['q1s'][-1]:.3f} | {V['r']['dense'][-1]:.3f} | {V['r']['q1s'][-1]:.3f} |")
+            L += ["", "| Metric | dense mean ± SD (min–max) | Q1s mean ± SD (min–max) | Δ mean ± SD (min–max), points | seeds with Δ > 0 / = 0 / < 0 |",
+                  "|---|---|---|---|---|"]
+            for k in "snlr":
+                dd, qq = V[k]["dense"], V[k]["q1s"]
+                dl = [100 * (x - y) for x, y in zip(qq, dd)]
+                f3 = lambda xs: f"{st.mean(xs):.3f} ± {st.stdev(xs):.3f} ({min(xs):.3f}–{max(xs):.3f})"
+                L.append(f"| {MET[k]} | {f3(dd)} | {f3(qq)} | {st.mean(dl):+.1f} ± {st.stdev(dl):.1f} ({min(dl):+.1f} to {max(dl):+.1f}) | "
+                         f"{sum(x > 1e-9 for x in dl)} / {sum(abs(x) <= 1e-9 for x in dl)} / {sum(x < -1e-9 for x in dl)} |")
+            L.append("")
+            KGV = V
     pr = next(t for t in tests if t["ctx"] == "B_kg" and t["metric"] == "s")
-    L += ["### Primary comparison (pre-declared)", "",
-          f"Setting B KG2RAG mode, strict SAcc: dense+Q1-SPLADE RRF {mean('B_kg', 'q1s', 's')[0]:.3f} vs dense "
-          f"{mean('B_kg', 'dense', 's')[0]:.3f} (Δ {100 * (mean('B_kg', 'q1s', 's')[0] - mean('B_kg', 'dense', 's')[0]):+.1f} points; "
+    pd_, pm_ = mean_of(R["B_kg"]["dense"], "s")[0], mean_of(R["B_kg"]["q1s"], "s")[0]
+    L += ["### Primary comparison (pre-declared; PYTHONHASHSEED = 0 per the protocol amendment)", "",
+          f"Setting B KG2RAG mode, strict SAcc: dense+Q1-SPLADE RRF {pm_:.3f} vs dense {pd_:.3f} (Δ {100 * (pm_ - pd_):+.1f} points; "
           f"{pr['a_only']} arm-only / {pr['d_only']} dense-only; McNemar p = {pr['p']:.3f}, Holm p = {pr['holm']:.3f}).", ""]
+
+    # ---- hash-seed limitation section
+    H = f"{a.run_dir}/hashseed_diag"
+    dq = json.load(open(f"{H}/diff_questions.json"))["diff"]
+    saved_kg = json.load(open(f"{a.saved_dir}/dev_kg_dense_hardB_entsib.json"))
+    rerun = json.load(open(f"{a.run_dir}/B_kg_dense.json"))
+    ctrl = [q for q in qids if q not in dq][:20]
+    chk = json.load(open(f"{a.run_dir}/B_kg_dense.info.json"))
+    G = ["## Hash-seed non-determinism in KG2RAG mode", "",
+         "For the thesis limitations. The KG2RAG postprocessors (KG expansion, GraphFilter) iterate Python sets of strings, "
+         "so the chunks they select depend on the per-process string-hash seed (PYTHONHASHSEED; random per process unless set). "
+         "The pipeline code is unchanged; the seed was never recorded for the earlier runs.", "",
+         f"- Wrapper check (unrecorded, random hash seed): the dense KG rerun `B_kg_dense.json` vs saved `dev_kg_dense_hardB_entsib.json`: "
+         f"identical seed docs {chk['seeds_match']}/200, identical answers **{chk['identical_answers']}/200**, identical supporting chunks "
+         f"{chk['identical_sp']}/200. The KG files of the dev pools were unchanged (0 of 4,213 modified after the dev run).",
+         f"- Frozen KG chain only (`tools/kg_hashseed_check.py`, no LLM; dense seeds → entity+siblings → GraphFilter → Naive), "
+         f"on the {len(dq)} questions whose supporting chunks differed plus {len(ctrl)} control questions:", "",
+         f"| PYTHONHASHSEED | differing q: = saved run (of {len(dq)}) | differing q: = unrecorded-seed rerun (of {len(dq)}) | controls: = saved run (of {len(ctrl)}) |",
+         "|---|---|---|---|"]
+    for s in (0, 1, 2):
+        o = json.load(open(f"{H}/kgchain_h{s}.json"))
+        G.append(f"| {s} | {sum(o[q] == saved_kg['sp'][q] for q in dq)} | {sum(o[q] == rerun['sp'][q] for q in dq)} | "
+                 f"{sum(o[q] == saved_kg['sp'][q] for q in ctrl)} |")
+    o0, o0b = json.load(open(f"{H}/kgchain_h0.json")), json.load(open(f"{H}/kgchain_h0_repeat.json"))
+    G += ["", f"- Same seed twice (PYTHONHASHSEED = 0, two processes): identical on {sum(o0[q] == o0b[q] for q in o0)}/{len(o0)} questions, "
+          "so a fixed seed makes KG mode deterministic.", ""]
+    G += ["- Full dense KG2RAG answer runs under PYTHONHASHSEED 0–4 (this report):", "",
+          "| PYTHONHASHSEED | strict SAcc | normalised SAcc | LAcc | ROUGE-2 F1 | identical answers vs saved run |", "|---|---|---|---|---|---|"]
+    for j, h in enumerate(HS):
+        G.append(f"| {h} | {KGV['s']['dense'][j]:.3f} | {KGV['n']['dense'][j]:.3f} | {KGV['l']['dense'][j]:.3f} | {KGV['r']['dense'][j]:.3f} | "
+                 f"{info[f'B_kg_dense_h{h}']['identical_answers']}/200 |")
+    sv = per_q(f"{a.saved_dir}/dev_kg_dense_hardB_entsib.json")
+    ru = per_q(f"{a.run_dir}/B_kg_dense.json")
+    G.append(f"| saved run (unrecorded) | {mean_of(sv, 's')[0]:.3f} | {mean_of(sv, 'n')[0]:.3f} | {mean_of(sv, 'l')[0]:.3f} | {mean_of(sv, 'r')[0]:.3f} | — |")
+    G.append(f"| rerun 2026-11-22 (unrecorded) | {mean_of(ru, 's')[0]:.3f} | {mean_of(ru, 'n')[0]:.3f} | {mean_of(ru, 'l')[0]:.3f} | {mean_of(ru, 'r')[0]:.3f} | {chk['identical_answers']}/200 |")
+    ds = KGV["s"]["dense"]
+    ans = {h: json.load(open(f"{a.run_dir}/B_kg_dense_h{h}.json"))["answer"] for h in HS}
+    pair = [sum(ans[x][q] == ans[y][q] for q in qids) for i, x in enumerate(HS) for y in HS[i + 1:]]
+    G += ["", f"Dense strict SAcc across seeds 0–4: mean {st.mean(ds):.3f}, SD {st.stdev(ds):.3f}, range {min(ds):.3f}–{max(ds):.3f} "
+          f"({100 * (max(ds) - min(ds)):.1f} points). Identical answers between seed pairs: {min(pair)}–{max(pair)}/200. "
+          "Plain mode has no such sets and reproduces the saved runs 200/200, so the effect is confined to KG mode. The earlier "
+          "KG-mode dev and test runs are single draws from this spread.", ""]
     with open(md, "a") as f:
-        f.write("\n".join(L) + "\n")
-    json.dump(dict(meta=dict(commit=commit, info=info), perq=R, tests=tests), open(f"{a.run_dir}/perq.json", "x"))
+        f.write("\n".join(L + G) + "\n")
+    json.dump(dict(meta=dict(commit=commit, info=info), perq=R, kg_by_seed=KG, tests=tests), open(f"{a.run_dir}/perq.json", "x"))
     stage("score written")
-    print("\n".join(L))
+    print("\n".join(L + G))
 
 
 def main():
