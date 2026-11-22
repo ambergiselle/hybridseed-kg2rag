@@ -18,7 +18,8 @@ Embedders E:
 Lexical sides (unchanged from Phase 1/2): BM25 = L0 (rank_bm25 BM25Okapi over retrievers.tokenize; open: the cached
   output/bioasq/open/bm25.pkl), S1 = SPLADE on the question, Q1-SPLADE = SPLADE on "question pseudo-passage" with the
   cached q1_generations_dev.json (lexical_phase2.Splade8; pool texts encoded as in Phase 2; open: splade_open_csr.npz).
-Ranking: Setting B = the pipeline's per-question pools (bioasq_candidates + build_chunks with distractors_hard15.json,
+Ranking: Setting B = the pipeline's per-question pools; HF embedders' dense scores via the pipeline's own VectorStoreIndex +
+  HybridAlphaRetriever.dense_scores (MedCPT: inner product of its encoders); (bioasq_candidates + build_chunks with distractors_hard15.json,
   dedup_chunks), order (-score, tie_break_key(qid, chunk id)) as retrievers._top_k, RRF k = 60 over scores_to_ranks
   (min ranks) as RRFRetriever; doc-level answer-bearing Hit@k / MRR@10 as the seed tables (evaluate.answer_bearing_docs,
   145 q). Open = the 46,242-passage corpus (MD5-de-duplicated), ranked_top (-score, tie_break_key(qid, passage id)),
@@ -94,7 +95,7 @@ class MedCPT:
 def encoder(e):
     if e == "medcpt":
         return MedCPT()
-    return HFEnc(EMB[e], None if e == "mxbai" else 64)  # mxbai: the pipeline's default batch (as VectorStoreIndex / corpus_emb.npy)
+    return HFEnc(EMB[e], None if e == "mxbai" else 64)  # open corpus batch; Setting B uses the pipeline's VectorStoreIndex path
 
 
 def main():
@@ -132,8 +133,9 @@ def main():
     pools = {}
     for q in dev:
         _, dc, _, _ = K.build_chunks(K.bioasq_candidates(q, lookup, all_ids, 15, saved=dist), {})
+        raw = list(dc)  # as process_sample: VectorStoreIndex gets the un-deduplicated chunks
         dc = dedup_chunks(dc)
-        pools[str(q["id"])] = dict(ids=[n.id_ for n in dc], texts=[n.text for n in dc])
+        pools[str(q["id"])] = dict(ids=[n.id_ for n in dc], texts=[n.text for n in dc], raw=raw)
     splade = Splade8()
     uniq = sorted({t for p in pools.values() for t in p["texts"]})
     row = {t: i for i, t in enumerate(uniq)}
@@ -210,18 +212,30 @@ def main():
             Pe = enc.p(texts)
             np.save(cpath, Pe)
             stage(f"{e}: encoded the open corpus {Pe.shape} in {time.time() - t0:.0f} s -> {cpath}")
-        bpath = f"{O}/cache/settingB_{e}.npy"
-        if os.path.exists(bpath):
-            Be = np.load(bpath)
-        else:
-            Be = enc.p(uniq)
-            np.save(bpath, Be)
+        if e == "medcpt":
+            bpath = f"{O}/cache/settingB_{e}.npy"
+            if os.path.exists(bpath):
+                Be = np.load(bpath)
+            else:
+                Be = enc.p(uniq)
+                np.save(bpath, Be)
+            denseB = {str(q["id"]): [float(x) for x in Be[[row[t] for t in pools[str(q["id"])]["texts"]]] @ Qe[j]] for j, q in enumerate(dev)}
+        else:  # the pipeline's own dense path: VectorStoreIndex over the pool + HybridAlpha (alpha 1) dense_scores
+            from llama_index.core import Settings, VectorStoreIndex
+            from retrievers import HybridAlphaRetriever
+            Settings.embed_model = enc.m
+            denseB = {}
+            for q in dev:
+                p = pools[str(q["id"])]
+                r = HybridAlphaRetriever(VectorStoreIndex(p["raw"], show_progress=False), p["raw"], 10, alpha=1.0, qid=q["id"])
+                assert [n.id_ for n in r.doc_chunks] == p["ids"]
+                denseB[str(q["id"])] = r.dense_scores(q["body"])
         del enc
         for meth in METH:
             lists["B"][f"{e}_{meth}"], lists["open"][f"{e}_{meth}"] = {}, {}
         for j, q in enumerate(dev):
             qid = str(q["id"])
-            dB = [float(x) for x in Be[[row[t] for t in pools[qid]["texts"]]] @ Qe[j]]
+            dB = denseB[qid]
             lists["B"][f"{e}_alone"][qid] = topB(qid, dB)
             for lx in ("bm25", "s1", "q1s"):
                 lists["B"][f"{e}_{lx}"][qid] = topB(qid, rrfB(dB, lexB[qid][lx]))
