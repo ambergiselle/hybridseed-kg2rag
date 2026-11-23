@@ -13,7 +13,8 @@ Settings.embed_model = E (HybridAlphaRetriever alpha 1 = dense; RRFRetriever = +
 scores_to_ranks with the pipeline's BM25Okapi pool scores (+BM25), _top_k order. Every list is derived twice (fresh index /
 fresh encoding) and must be identical; mxbai dense / +BM25 must equal the seed docs of the frozen test runs in
 output/bioasq/test/ (read only). Answers: the unchanged kg_rag_distractor.predict / process_sample with build_retriever ->
-the fixed seeds. Outputs in output/bioasq/test_final/ (never overwritten); the commit hash is in every output file.
+the fixed seeds, with --overflow_fallback in all 7 runs and the timing study (a final context that does not fit one reader
+prompt drops its lowest-reranked chunk(s) until it fits; every trigger is logged and stored in meta). Outputs in output/bioasq/test_final/ (never overwritten); the commit hash is in every output file.
 """
 import argparse
 import json
@@ -201,11 +202,20 @@ def stage_seeds(a, test, commit):
                     split = True
                 exact[f"{qid}|{r}"] = dict(split=split, n_chunks=len(texts), context_tokens=ctx, budget=budget, over=max(0, ctx - budget),
                                            prompt_tokens=len(tok(K.QA_PROMPT.format(context_str="".join(texts), query_str=q["body"]))))
+                if split:  # --overflow_fallback (the same postprocessor as in the answer runs); fails loud if it cannot make it fit
+                    sink = []
+                    try:
+                        K.OverflowFallbackPostprocessor(reranker=reranker, synth=synth, qid=qid, tag=r, sink=sink).postprocess_nodes(nodes, query_bundle=qb)
+                        exact[f"{qid}|{r}"]["fallback"] = sink[0]
+                    except RuntimeError as e:
+                        exact[f"{qid}|{r}"]["fallback_error"] = str(e)
         split_bound["exact_at_risk"] = exact
         stage(f"exact split check (actual final contexts): {exact}")
-        bad = {k: v for k, v in exact.items() if v["split"]}
+        split_bound["expected_fallbacks"] = sorted(k for k, v in exact.items() if v["split"])
+        stage(f"expected overflow fallbacks in the answer runs: {split_bound['expected_fallbacks']}")
+        bad = {k: v for k, v in exact.items() if v["split"] and "fallback" not in v}
         if bad:
-            L = ["", f"## STOPPED before any answer run: real prompt overflow ({time.strftime('%F %T')}, commit `{commit}`)", "",
+            L = ["", f"## STOPPED before any answer run: prompt overflow the fallback cannot fix ({time.strftime('%F %T')}, commit `{commit}`)", "",
                  f"The exact check (each run's actual final KG2RAG context, PYTHONHASHSEED 0) found {len(bad)} (question, run) pairs whose context "
                  f"does not fit one reader prompt (context budget {split_bound['context_budget_tokens']} Llama tokens = context window 8128 − "
                  "num_output 256 − the QA_PROMPT template); with the context-window fix such a prompt raises instead of being split, so the run "
@@ -299,7 +309,8 @@ def base_args(a, path, retriever="dense", lexical="rank_bm25"):
     return SimpleNamespace(llm_model=a.llm_model, llm_api_base=a.llm_api_base, llm_timeout=200, max_tokens=256,
                            embed_model="mixedbread-ai/mxbai-embed-large-v1", device="cuda", retriever=retriever, lexical=lexical, top_k=10,
                            alpha=0.5, rrf_k=60, use_tpt=False, no_kg=False, expansion="entity+siblings",
-                           n_distractors=15, checkpoint_every=20, result_path=path, rerank_batch_size=8)
+                           n_distractors=15, checkpoint_every=20, result_path=path, rerank_batch_size=8,
+                           overflow_fallback=True, run_tag="", overflow_log=[])  # --overflow_fallback in all 7 runs and the timing study
 
 
 def stage_answers(a, test, commit):
@@ -319,6 +330,7 @@ def stage_answers(a, test, commit):
     S = json.load(open(f"{RD}/seeds.json"))
     seeds = S["seeds"][a.run]
     args = base_args(a, path)
+    args.run_tag = a.run
     stage(f"START {a.run} ({NAME[a.run]}) on {len(test)} test questions, RERANK_BS=8 -> {path}")
     K.init_models(args)
     kg = K.read_kg(HARD_KG)
@@ -329,11 +341,13 @@ def stage_answers(a, test, commit):
     t0 = time.time()
     pred = K.predict(args, test, kg, reranker, lookup_hf, all_ids)
     pred["meta"] = dict(commit=commit, pythonhashseed=0, run=a.run, name=NAME[a.run], rerank_bs=8, split="test_1400", setting="B",
-                        mode="KG2RAG entity+siblings", context_window_fix="e063e00")
+                        mode="KG2RAG entity+siblings", context_window_fix="e063e00", overflow_fallback=True,
+                        overflow_fallback_triggers=args.overflow_log)
     K.write_json(pred, path)
     doc_list = lambda cids: list(dict.fromkeys(c.split("##")[0] for c in cids))
     same = sum(pred["seed_docs"][str(q["id"])] == doc_list([c for c, _ in seeds[str(q["id"])]]) for q in test)
-    info = dict(run=a.run, commit=commit, seconds=round(time.time() - t0), seeds_match=same, n=len(test), empty=sum(not v for v in pred["answer"].values()))
+    info = dict(run=a.run, commit=commit, seconds=round(time.time() - t0), seeds_match=same, n=len(test), empty=sum(not v for v in pred["answer"].values()),
+                overflow_fallbacks=[t["qid"] for t in args.overflow_log])
     json.dump(info, xopen(f"{RD}/{a.run}_h0.info.json"))
     stage(f"DONE {a.run}: {info}")
     if same != len(test):
@@ -363,6 +377,7 @@ def stage_timing(a, test, commit):
         _, kind, lex = RUNS[r]
         Settings.embed_model = HFEnc(EMB[e], None if e == "mxbai" else 64).m
         args.retriever, args.lexical = kind, lex or "rank_bm25"
+        args.run_tag = f"timing:{r}"
         main = json.load(open(f"{RD}/{r}_h0.json"))["answer"]
         times, eq = [], 0
         for i, q in enumerate(test[:TIMING_Q[1]]):
@@ -378,7 +393,7 @@ def stage_timing(a, test, commit):
     json.dump(dict(meta=dict(commit=commit, pythonhashseed=0, questions=f"test[{TIMING_Q[0]}:{TIMING_Q[1]}] (test[0:{TIMING_Q[0]}] warm-up)",
                              note="real pipeline path: pool build, VectorStoreIndex embedding of the pool with E (GPU), seed retrieval, KG expansion, "
                                   "GraphFilter + reranker, one reader call to vLLM; one question at a time"),
-                   timing=T, answers_equal_main_run=same), xopen(out))
+                   timing=T, answers_equal_main_run=same, overflow_fallback_triggers=args.overflow_log), xopen(out))
 
 
 # ------------------------------------------------------------------ score
@@ -405,6 +420,8 @@ def stage_score(a, test, commit):
             ideal = E.ideal_answer_text(gold[q].get("ideal_answer"))
             o[q] = dict(s=s_, l=l_, r=E.SCORER.score(ideal, just)["rouge2"].fmeasure if (just and ideal) else None)
         R[r] = o
+    fb = {r: [t["qid"] for t in json.load(open(f"{RD}/{r}_h0.json"))["meta"]["overflow_fallback_triggers"]] for r in RUNS}
+    fb_trig = {r: json.load(open(f"{RD}/{r}_h0.json"))["meta"]["overflow_fallback_triggers"] for r in RUNS}
     splits = {r: open(f"{M}/output/logs/test_final.{r}_h0.bs8.log", errors="replace").read().count("prompt repack oversize") for r in RUNS}
     common = [q for q in qids if all(R[r][q]["r"] is not None for r in RUNS)]
     mean = lambda xs: sum(xs) / len(xs)
@@ -421,9 +438,13 @@ def stage_score(a, test, commit):
          f"({m['coverage']['with_triplets']:,} with triplets); no new extraction.",
          f"- Seed lists re-derive deterministically (two independent passes, ids and scores): " + ", ".join(f"{r} {v}/1400" for r, v in m["determinism"].items())
          + f"; mxbai dense / +BM25 seed docs = the frozen test runs in `output/bioasq/test/`: {m['frozen_match']['mxbai_dense']}/1400 / {m['frozen_match']['mxbai_bm25']}/1400.",
-         f"- Prompt splits: impossible by construction (the 10 longest passages of every pool fit one reader prompt: worst case "
-         f"{m['split_bound']['worst_case_prompt_tokens_max']} Llama tokens, context budget {m['split_bound']['context_budget_tokens']}); "
-         f"observed in the run logs: " + ", ".join(f"{r} {v}" for r, v in splits.items()) + ".",
+         f"- Prompt splits: none possible outside the at-risk questions (the 10 longest passages of every other pool fit one reader prompt); "
+         f"at-risk questions checked exactly: {', '.join(m['split_bound']['at_risk'])}. Overflow fallback (`--overflow_fallback`, all 7 runs: drop the "
+         f"lowest-reranked chunk(s) until the context fits) expected from the seeds-stage check: {m['split_bound'].get('expected_fallbacks', [])}; "
+         f"triggered in the answer runs: " + "; ".join(f"{r} {fb[r] or 'none'}" for r in RUNS) + ". Details: "
+         + "; ".join(f"{t['qid']} / {r}: dropped {len(t['dropped'])} chunk(s) ({', '.join(d['id'] for d in t['dropped'])}), context "
+                     f"{t['before']['context_tokens']} → {t['after']['context_tokens']} tokens (budget {t['budget']})" for r in RUNS for t in fb_trig[r])
+         + f". `prompt repack oversize` errors in the run logs: " + ", ".join(f"{r} {v}" for r, v in splits.items()) + ".",
          f"- Runs: seed docs = seeds 1400/1400 and empty answers per run: " + ", ".join(f"{r} {info[r]['seeds_match']}/{info[r]['empty']}" for r in RUNS) + ".",
          f"- Timing study answers = main-run answers (real pipeline path vs fixed seeds): " + ", ".join(f"{r} {v}/100" for r, v in TIM["answers_equal_main_run"].items()) + ".", "",
          "### Table 1 — Setting B test, KG2RAG mode", "",

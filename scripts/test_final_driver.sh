@@ -16,7 +16,7 @@ cd $W/code
 echo "[$(ts)] === test_final driver start (worktree $(git rev-parse --abbrev-ref HEAD) $(git rev-parse --short HEAD), driver PID $$, session $(ps -o sid= -p $$)) ==="
 git diff --quiet HEAD -- . ../scripts || { echo "[$(ts)] uncommitted changes; refusing"; exit 1; }
 git diff --quiet e063e00 HEAD -- pools.py util evaluate.py || { echo "[$(ts)] pipeline files differ from e063e00 beyond the lexical option; refusing"; exit 1; }
-echo "[$(ts)] pipeline vs e063e00 (expected: the bm25s lexical option only):"; git diff --stat e063e00 HEAD -- kg_rag_distractor.py retrievers.py
+echo "[$(ts)] pipeline vs e063e00 (expected: the bm25s lexical option + the --overflow_fallback flag, enabled in all 7 runs):"; git diff --stat e063e00 HEAD -- kg_rag_distractor.py retrievers.py
 vllm_parents() { ps -eo pid=,args= | awk '$2 ~ /python/ && $3 ~ /\/vllm$/ && $4 == "serve" {print $1}'; }
 if curl -sf localhost:8000/v1/models >/dev/null || [ -n "$(vllm_parents)" ]; then echo "[$(ts)] a vLLM server is already running; refusing"; exit 1; fi
 [ "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)" -eq 0 ] || { echo "[$(ts)] GPU not empty; refusing"; exit 1; }

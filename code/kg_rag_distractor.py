@@ -34,7 +34,11 @@ from FlagEmbedding import FlagReranker
 from llama_index.core import PromptTemplate, Settings, VectorStoreIndex
 from llama_index.core.query_engine import RetrieverQueryEngine
 from llama_index.core.response_synthesizers import ResponseMode
-from llama_index.core.schema import TextNode
+from typing import Any
+
+from llama_index.core.postprocessor.types import BaseNodePostprocessor
+from llama_index.core.prompts.prompt_utils import get_biggest_prompt
+from llama_index.core.schema import MetadataMode, TextNode
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.openai_like import OpenAILike
 from pools import build_pool, get_distractors
@@ -70,6 +74,63 @@ QA_PROMPT = (
     "function, the underlying cause of cystic fibrosis.\n"
     "---------------------\nQ: {query_str}\nA: "
 )
+
+
+# --overflow_fallback (test/final, off by default): if the final context does not fit one reader prompt, drop the
+# lowest-reranked chunk(s) until it fits, and log every trigger. "Reranked" = bge-reranker-large score of (question,
+# chunk text), computed only when the context overflows; ties drop the later chunk first. The remaining chunks keep
+# their order. The fit test is the reader's own packing (CompactAndRefine._make_compact_text_chunks), so the
+# synthesizer's fail-loud check for any other split stays in place.
+class OverflowFallbackPostprocessor(BaseNodePostprocessor):
+    reranker: Any = None
+    synth: Any = None
+    qid: str = ""
+    tag: str = ""
+    sink: Any = None
+
+    @classmethod
+    def class_name(cls) -> str:
+        return "OverflowFallbackPostprocessor"
+
+    def _fits(self, query, nodes):
+        try:
+            self.synth._make_compact_text_chunks(query, [n.node.get_content(metadata_mode=MetadataMode.LLM) for n in nodes])
+            return True
+        except RuntimeError:
+            return False
+
+    def _postprocess_nodes(self, nodes, query_bundle=None):
+        q = query_bundle.query_str
+        if self._fits(q, nodes):
+            return nodes
+        tok = Settings.tokenizer
+        ctx = lambda ns: len(tok("".join(n.node.get_content(metadata_mode=MetadataMode.LLM) for n in ns)))
+        prompt = lambda ns: len(tok(QA_PROMPT.format(context_str="".join(n.node.get_content(metadata_mode=MetadataMode.LLM) for n in ns), query_str=q)))
+        biggest = get_biggest_prompt([self.synth._text_qa_template.partial_format(query_str=q),
+                                      self.synth._refine_template.partial_format(query_str=q)])
+        budget = self.synth._prompt_helper._get_available_chunk_size(biggest)
+        before = dict(n_chunks=len(nodes), context_tokens=ctx(nodes), prompt_tokens=prompt(nodes))
+        scores = self.reranker.compute_score([(q, n.node.text) for n in nodes])
+        scores = scores if isinstance(scores, list) else [scores]
+        keep, dropped = list(nodes), []
+        for i in sorted(range(len(nodes)), key=lambda i: (scores[i], -i)):
+            if self._fits(q, keep):
+                break
+            k = keep.index(nodes[i])
+            node = keep.pop(k)
+            # keep NaivePostprocessor's entity-boundary newline if the dropped chunk carried it
+            if node.node.text.endswith("\n") and k > 0 and not keep[k - 1].node.text.endswith("\n") \
+                    and keep[k - 1].node.id_.split("##")[0] == node.node.id_.split("##")[0]:
+                keep[k - 1].node.text += "\n"
+            dropped.append(dict(id=node.node.id_, rerank_score=float(scores[i]), tokens=len(tok(node.node.text))))
+        if not self._fits(q, keep):
+            raise RuntimeError(f"overflow fallback: {self.qid} still does not fit after dropping {len(dropped)} chunks")
+        rec = dict(qid=str(self.qid), run=self.tag, budget=budget, before=before,
+                   after=dict(n_chunks=len(keep), context_tokens=ctx(keep), prompt_tokens=prompt(keep)), dropped=dropped)
+        logger.warning("OVERFLOW-FALLBACK %s", json.dumps(rec))
+        if self.sink is not None:
+            self.sink.append(rec)
+        return keep
 
 
 # Setup functions
@@ -259,6 +320,16 @@ def process_sample(args, sample, kg, reranker, passage_lookup, all_passage_ids):
     synthesizer = get_response_synthesizer(
         response_mode=ResponseMode.COMPACT, text_qa_template=PromptTemplate(QA_PROMPT)
     )
+    if getattr(args, "overflow_fallback", False):  # off by default
+        postprocessors.append(
+            OverflowFallbackPostprocessor(
+                reranker=reranker,
+                synth=synthesizer,
+                qid=str(sample["id"]),
+                tag=getattr(args, "run_tag", ""),
+                sink=getattr(args, "overflow_log", None),
+            )
+        )
     query_engine = RetrieverQueryEngine(
         retriever=retriever,
         response_synthesizer=synthesizer,
@@ -426,6 +497,12 @@ def parse_args():
         help="Reranker batch size (128 = FlagReranker default; lower it if the GPU runs out of memory)",
     )
     g.add_argument("--device", default="cuda")
+    g.add_argument(
+        "--overflow_fallback",
+        action="store_true",
+        help="If the final context does not fit one reader prompt, drop the lowest-reranked chunk(s) until it fits "
+        "(logged as OVERFLOW-FALLBACK); off by default",
+    )
 
     p.add_argument(
         "--checkpoint_every",
