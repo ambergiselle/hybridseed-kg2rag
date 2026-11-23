@@ -192,15 +192,36 @@ def stage_seeds(a, test, commit):
                            NaivePostprocessor(dataset="bioasq")):
                     nodes = pp.postprocess_nodes(nodes, query_bundle=qb)
                 texts = [n.node.get_content(metadata_mode="llm") for n in nodes]
+                ctx = len(tok("".join(texts)))
+                budget = split_bound["context_budget_tokens"]
                 try:
                     synth._make_compact_text_chunks(q["body"], texts)
-                    exact[f"{qid}|{r}"] = len(tok(K.QA_PROMPT.format(context_str="".join(texts), query_str=q["body"])))
+                    split = False
                 except RuntimeError:
-                    exact[f"{qid}|{r}"] = "SPLIT"
+                    split = True
+                exact[f"{qid}|{r}"] = dict(split=split, n_chunks=len(texts), context_tokens=ctx, budget=budget, over=max(0, ctx - budget),
+                                           prompt_tokens=len(tok(K.QA_PROMPT.format(context_str="".join(texts), query_str=q["body"]))))
         split_bound["exact_at_risk"] = exact
-        stage(f"exact split check (actual final contexts, prompt tokens): {exact}")
-        if any(v == "SPLIT" for v in exact.values()):
-            sys.exit("an actual final context would split; stopping")
+        stage(f"exact split check (actual final contexts): {exact}")
+        bad = {k: v for k, v in exact.items() if v["split"]}
+        if bad:
+            L = ["", f"## STOPPED before any answer run: real prompt overflow ({time.strftime('%F %T')}, commit `{commit}`)", "",
+                 f"The exact check (each run's actual final KG2RAG context, PYTHONHASHSEED 0) found {len(bad)} (question, run) pairs whose context "
+                 f"does not fit one reader prompt (context budget {split_bound['context_budget_tokens']} Llama tokens = context window 8128 − "
+                 "num_output 256 − the QA_PROMPT template); with the context-window fix such a prompt raises instead of being split, so the run "
+                 "would fail. Nothing was run (no vLLM, no answers).", "",
+                 "| Question | Run | final-context chunks | context tokens | over budget by | full prompt tokens |", "|---|---|---|---|---|---|"]
+            for k, v in sorted(bad.items()):
+                qq, rr = k.split("|")
+                L.append(f"| {qq} | {NAME[rr]} | {v['n_chunks']} | {v['context_tokens']} | {v['over']} | {v['prompt_tokens']} |")
+            L += ["", "Options (none applied; the pipeline is unchanged until decided):", "",
+                  "1. Raise vLLM `--max-model-len` (frozen at 8192) for the test run, with `context_window` raised to match — changes a frozen setting for all runs.",
+                  "2. Let these questions split as before the fix (CompactAndRefine with the default refine prompt) and report the count — reintroduces the refine-split behaviour for them only.",
+                  "3. Truncate the reader context for these questions to the budget (drop the tail of the lowest-ranked chunk) — a new reader rule.",
+                  "4. Exclude these questions from all runs and report n = 1,400 − k — changes the test set.", ""]
+            with open(REP, "a") as f:
+                f.write("\n".join(L) + "\n")
+            sys.exit(f"an actual final context would overflow ({len(bad)} pairs); report written; stopping")
     abd = {str(q["id"]): E.answer_bearing_docs(q) for q in test}
     lab = [q for q in qids if abd[q]]
     seedm = {r: {q: dict(hit={str(k): E.hit_rate_at_k(doc_list([c for c, _ in seeds[r][q]][:k]), abd[q], k) for k in (1, 5, 10)},

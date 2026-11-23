@@ -11,6 +11,7 @@ LOGS=$M/output/logs
 PY=~/data/envs/vllm_test/bin/python
 VLLM=~/data/envs/vllm_test/bin/vllm
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTHONHASHSEED=0  # every stage (seeds, latency, answers, timing, score) runs with the same hash seed
 cd $W/code
 echo "[$(ts)] === test_final driver start (worktree $(git rev-parse --abbrev-ref HEAD) $(git rev-parse --short HEAD), driver PID $$, session $(ps -o sid= -p $$)) ==="
 git diff --quiet HEAD -- . ../scripts || { echo "[$(ts)] uncommitted changes; refusing"; exit 1; }
@@ -30,7 +31,7 @@ fi
 echo "[$(ts)] --- stage: seeds + checks (GPU encoders; no vLLM) ---"
 PYTHONHASHSEED=0 $PY -u tools/test_final.py --stage seeds || { echo "[$(ts)] seeds stage failed; not starting vLLM"; exit 1; }
 echo "[$(ts)] --- stage: CPU query latency (open corpus; no vLLM) ---"
-CUDA_VISIBLE_DEVICES="" $PY -u tools/test_final.py --stage latency || { echo "[$(ts)] latency stage failed"; exit 1; }
+CUDA_VISIBLE_DEVICES="" PYTHONHASHSEED=0 $PY -u tools/test_final.py --stage latency || { echo "[$(ts)] latency stage failed"; exit 1; }
 
 VP=""
 stop_vllm() {  # SIGTERM to the parent `vllm serve` PID only; never escalated
