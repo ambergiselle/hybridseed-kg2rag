@@ -109,20 +109,18 @@ def stage_seeds(a, test, commit):
                                   max_tokens=256, embed_model="mixedbread-ai/mxbai-embed-large-v1", device="cuda"))
     synth = K.get_response_synthesizer(response_mode=K.ResponseMode.COMPACT, text_qa_template=PromptTemplate(K.QA_PROMPT))
     tok = Settings.tokenizer
-    worst, splits = [], 0
+    worst, at_risk = [], []
     for q in test:
         texts = sorted((n.text for n in pools[str(q["id"])]["dd"]), key=lambda t: -len(tok(t)))[:10]
         texts = [t + "\n" for t in texts]
         try:
             synth._make_compact_text_chunks(q["body"], texts)
         except RuntimeError:
-            splits += 1
+            at_risk.append(str(q["id"]))
         worst.append(len(tok(K.QA_PROMPT.format(context_str="".join(texts), query_str=q["body"]))))
-    split_bound = dict(possible_splits=splits, worst_case_prompt_tokens_max=int(max(worst)), worst_case_mean=float(np.mean(worst)),
+    split_bound = dict(at_risk=at_risk, worst_case_prompt_tokens_max=int(max(worst)), worst_case_mean=float(np.mean(worst)),
                        context_budget_tokens=synth._prompt_helper._get_available_chunk_size(PromptTemplate(K.QA_PROMPT).partial_format(query_str="x")))
-    stage(f"split bound: {split_bound}")
-    if splits:
-        sys.exit("a prompt split is possible; stopping")
+    stage(f"split bound (10 longest pool passages): {split_bound}; questions at risk are checked exactly after the seeds")
 
     uniq = sorted({n.text for p in pools.values() for n in p["dd"]})
     row = {t: i for i, t in enumerate(uniq)}
@@ -171,6 +169,38 @@ def stage_seeds(a, test, commit):
     stage(f"mxbai seed docs = frozen test runs: {frozen}")
     if any(v != len(qids) for v in det.values()) or any(v != len(qids) for v in frozen.values()):
         sys.exit("seed lists are not deterministic / do not match the frozen test runs; stopping")
+    # exact split check for the at-risk questions: each run's real KG chain (fixed seeds -> entity+siblings -> GraphFilter with
+    # bge-reranker-large -> NaivePostprocessor), PYTHONHASHSEED 0, then the reader's own packing of the actual final context
+    if at_risk:
+        if os.environ.get("PYTHONHASHSEED") != "0":
+            sys.exit("the exact split check needs PYTHONHASHSEED=0")
+        from FlagEmbedding import FlagReranker
+        from llama_index.core.schema import NodeWithScore, QueryBundle
+        from util.kg_post_processor import GraphFilterPostProcessor, KGRetrievePostProcessor, NaivePostprocessor
+        reranker = FlagReranker(model_name_or_path=a.reranker, device="cuda", batch_size=8)
+        byq = {str(q["id"]): q for q in test}
+        exact = {}
+        for qid in at_risk:
+            q = byq[qid]
+            for r in RUNS:
+                ents, dc, ci, subkg = K.build_chunks(K.bioasq_candidates(q, lookup_hf, all_ids, 15, saved=dist), kg)
+                by = {n.id_: n for n in dedup_chunks(dc)}
+                nodes = [NodeWithScore(node=by[i], score=float(sc)) for i, sc in seeds[r][qid]]
+                qb = QueryBundle(q["body"])
+                for pp in (KGRetrievePostProcessor(dataset="bioasq", ents=ents, doc2kg=subkg, chunks_index=ci, expansion="entity+siblings"),
+                           GraphFilterPostProcessor(dataset="bioasq", use_tpt=False, topk=10, ents=ents, doc2kg=subkg, chunks_index=ci, reranker=reranker),
+                           NaivePostprocessor(dataset="bioasq")):
+                    nodes = pp.postprocess_nodes(nodes, query_bundle=qb)
+                texts = [n.node.get_content(metadata_mode="llm") for n in nodes]
+                try:
+                    synth._make_compact_text_chunks(q["body"], texts)
+                    exact[f"{qid}|{r}"] = len(tok(K.QA_PROMPT.format(context_str="".join(texts), query_str=q["body"])))
+                except RuntimeError:
+                    exact[f"{qid}|{r}"] = "SPLIT"
+        split_bound["exact_at_risk"] = exact
+        stage(f"exact split check (actual final contexts, prompt tokens): {exact}")
+        if any(v == "SPLIT" for v in exact.values()):
+            sys.exit("an actual final context would split; stopping")
     abd = {str(q["id"]): E.answer_bearing_docs(q) for q in test}
     lab = [q for q in qids if abd[q]]
     seedm = {r: {q: dict(hit={str(k): E.hit_rate_at_k(doc_list([c for c, _ in seeds[r][q]][:k]), abd[q], k) for k in (1, 5, 10)},

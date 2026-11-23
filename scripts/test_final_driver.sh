@@ -20,11 +20,15 @@ vllm_parents() { ps -eo pid=,args= | awk '$2 ~ /python/ && $3 ~ /\/vllm$/ && $4 
 if curl -sf localhost:8000/v1/models >/dev/null || [ -n "$(vllm_parents)" ]; then echo "[$(ts)] a vLLM server is already running; refusing"; exit 1; fi
 [ "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)" -eq 0 ] || { echo "[$(ts)] GPU not empty; refusing"; exit 1; }
 SNAP=$M/output/bioasq/test_final/output_test_before.md5
-[ -e $SNAP ] && { echo "[$(ts)] $SNAP exists; refusing"; exit 1; }
-( cd $M/output/bioasq/test && find . -type f | sort | xargs md5sum ) > $SNAP; echo "[$(ts)] md5 snapshot of $(wc -l < $SNAP) files in output/bioasq/test/ (must stay unchanged)"
+if [ -e $SNAP ]; then  # from an earlier attempt: must still describe output/bioasq/test/ exactly
+  [ "$(wc -l < $SNAP)" -eq "$(find $M/output/bioasq/test -type f | wc -l)" ] && ( cd $M/output/bioasq/test && md5sum -c --quiet $SNAP ) || { echo "[$(ts)] $SNAP does not match output/bioasq/test/; refusing"; exit 1; }
+  echo "[$(ts)] md5 snapshot $SNAP (earlier attempt) still matches output/bioasq/test/"
+else
+  ( cd $M/output/bioasq/test && find . -type f | sort | xargs md5sum ) > $SNAP; echo "[$(ts)] md5 snapshot of $(wc -l < $SNAP) files in output/bioasq/test/ (must stay unchanged)"
+fi
 
 echo "[$(ts)] --- stage: seeds + checks (GPU encoders; no vLLM) ---"
-$PY -u tools/test_final.py --stage seeds || { echo "[$(ts)] seeds stage failed; not starting vLLM"; exit 1; }
+PYTHONHASHSEED=0 $PY -u tools/test_final.py --stage seeds || { echo "[$(ts)] seeds stage failed; not starting vLLM"; exit 1; }
 echo "[$(ts)] --- stage: CPU query latency (open corpus; no vLLM) ---"
 CUDA_VISIBLE_DEVICES="" $PY -u tools/test_final.py --stage latency || { echo "[$(ts)] latency stage failed"; exit 1; }
 
