@@ -530,7 +530,6 @@ def stage_score(a, test, commit):
           "| Run | Params | Index size | Corpus encoding GPU / CPU (extrap.) | Query latency (CPU) | End-to-end / question | Strict SAcc | LAcc | ROUGE-2 F1 | Hit@5 | Hit@10 | MRR@10 |",
           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in ("mxbai_dense", "minilm_dense", "minilm_bm25", "minilm_bm25s"):
-        c = COST[C[r]]
         L.append(table2_row(r, qual, LAT, COST, TIM))
     L.append("")
     # internal statistics (not for the thesis table)
