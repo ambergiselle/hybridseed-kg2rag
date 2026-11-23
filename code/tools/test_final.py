@@ -366,15 +366,22 @@ def stage_timing(a, test, commit):
     out = f"{RD}/timing.json"
     if os.path.exists(out):
         sys.exit(f"refusing to overwrite {out}")
+    import gc
+    import torch
     args = base_args(a, f"{RD}/timing_unused.json")
+    args.device = "cpu"  # init_models: LLM client + Llama tokenizer; its default embed model is loaded on the CPU and dropped below
     K.init_models(args)
+    Settings._embed_model = None
+    gc.collect()
     kg = K.read_kg(HARD_KG)
-    reranker = FlagReranker(model_name_or_path=a.reranker, device="cuda", batch_size=8)
     lookup_hf, all_ids = K.load_ragmini_corpus()
     args.saved_distractors = json.load(open(DIST))
-    T, same = {}, {}
+    T, same, gpu = {}, {}, {}
     for r, e in (("mxbai_dense", "mxbai"), ("minilm_dense", "minilm"), ("minilm_bm25", "minilm"), ("minilm_bm25s", "minilm")):
         _, kind, lex = RUNS[r]
+        # this configuration's models only (embedder + bge-reranker-large, RERANK_BS 8); freed before the next one
+        torch.cuda.reset_peak_memory_stats()
+        reranker = FlagReranker(model_name_or_path=a.reranker, device="cuda", batch_size=8)
         Settings.embed_model = HFEnc(EMB[e], None if e == "mxbai" else 64).m
         args.retriever, args.lexical = kind, lex or "rank_bm25"
         args.run_tag = f"timing:{r}"
@@ -389,14 +396,71 @@ def stage_timing(a, test, commit):
                 eq += ans == main[str(q["id"])]
         T[r] = dict(mean_s=float(np.mean(times)), median_s=float(np.median(times)), n=len(times))
         same[r] = eq
+        gpu[r] = round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)
+        del reranker
+        Settings._embed_model = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        stage(f"timing {r}: peak torch GPU memory {gpu[r]} GiB; models freed (torch reserved now {torch.cuda.memory_reserved() / 2 ** 30:.2f} GiB)")
         stage(f"timing {r}: {T[r]}; answers = main run {eq}/{len(times)}")
     json.dump(dict(meta=dict(commit=commit, pythonhashseed=0, questions=f"test[{TIMING_Q[0]}:{TIMING_Q[1]}] (test[0:{TIMING_Q[0]}] warm-up)",
-                             note="real pipeline path: pool build, VectorStoreIndex embedding of the pool with E (GPU), seed retrieval, KG expansion, "
+                             note="one configuration's models (embedder + bge-reranker-large, RERANK_BS 8) loaded at a time and freed before the next; real pipeline path: pool build, VectorStoreIndex embedding of the pool with E (GPU), seed retrieval, KG expansion, "
                                   "GraphFilter + reranker, one reader call to vLLM; one question at a time"),
-                   timing=T, answers_equal_main_run=same, overflow_fallback_triggers=args.overflow_log), xopen(out))
+                   timing=T, answers_equal_main_run=same, peak_torch_gpu_gib=gpu, overflow_fallback_triggers=args.overflow_log), xopen(out))
+    stage(f"wrote {out}")
 
 
 # ------------------------------------------------------------------ score
+TIMING_PENDING = "pending (timing study)"
+
+
+def timing_check_line(TIM):
+    if TIM is None:
+        return f"- Timing study answers = main-run answers (real pipeline path vs fixed seeds): {TIMING_PENDING}."
+    return ("- Timing study answers = main-run answers (real pipeline path vs fixed seeds): "
+            + ", ".join(f"{r} {v}/100" for r, v in TIM["answers_equal_main_run"].items()) + ".")
+
+
+def table2_row(r, qual, LAT, COST, TIM):
+    C = {"mxbai_dense": "mxbai", "minilm_dense": "minilm", "minilm_bm25": "minilm", "minilm_bm25s": "minilm"}
+    lx = LAT["lexical_index"]
+    extra_idx = {"mxbai_dense": "", "minilm_dense": "", "minilm_bm25": f" + {lx['rank_bm25_pickle_mb']:.0f} MB BM25 (rank_bm25 pickle)",
+                 "minilm_bm25s": f" + {lx['bm25s_index_mb']:.0f} MB BM25 (bm25s sparse index)"}
+    c, q = COST[C[r]], qual[r]
+    e2e = f"{TIM['timing'][r]['mean_s']:.2f} s" if TIM else TIMING_PENDING
+    return (f"| {NAME[r]} | {c['params_m']:.1f} M | {c['index_mb']:.0f} MB{extra_idx[r]} | {c['enc_cuda_corpus_min_extrap']:.1f} min / "
+            f"{c['enc_cpu_corpus_min_extrap']:.0f} min | {LAT['arms_ms'][r]:.1f} ms | {e2e} | {q['s']:.3f} | {q['l']:.3f} | {q['r']:.3f} | "
+            f"{q['h5']:.3f} | {q['h10']:.3f} | {q['mrr']:.3f} |")
+
+
+def stage_timing_fill(a, test, commit):
+    """After the timing study: put its end-to-end times (and answer check) into the pending cells of Table 2 in test_final.md."""
+    TIM = json.load(open(f"{RD}/timing.json"))
+    SC = json.load(open(f"{RD}/scores.json"))
+    LAT = json.load(open(f"{RD}/latency.json"))
+    COST = json.load(open(f"{EMBA}/answers/cost.json"))["embedders"]
+    if TIM["meta"]["pythonhashseed"] != 0:
+        sys.exit("timing.json: hash seed mismatch")
+    txt = open(REP).read()
+    if TIMING_PENDING not in txt:
+        sys.exit("no pending timing cells in the report; refusing")
+    for r in ("mxbai_dense", "minilm_dense", "minilm_bm25", "minilm_bm25s"):
+        old, new = table2_row(r, SC["quality"], LAT, COST, None), table2_row(r, SC["quality"], LAT, COST, TIM)
+        if txt.count(old) != 1:
+            sys.exit(f"Table 2 row for {r} not found exactly once; refusing")
+        txt = txt.replace(old, new)
+    old, new = timing_check_line(None), timing_check_line(TIM)
+    if txt.count(old) != 1:
+        sys.exit("timing check line not found exactly once; refusing")
+    txt = txt.replace(old, new)
+    txt += (f"\nNote ({time.strftime('%F')}): Table 2's end-to-end column and the timing-study check were filled from `timing.json` "
+            f"(timing study rerun alone after a CUDA OOM in the first attempt, commit `{TIM['meta']['commit']}`: one configuration's models "
+            f"loaded at a time and freed before the next, vLLM 0.72, RERANK_BS 8, one request at a time; peak torch GPU memory per configuration "
+            f"{TIM.get('peak_torch_gpu_gib')} GiB). Everything else in the results is unchanged (scoring commit `{SC['meta']['commit']}`).\n")
+    open(REP, "w").write(txt)
+    stage("Table 2 end-to-end column filled")
+
+
 def stage_score(a, test, commit):
     from scipy.stats import binomtest, t as tdist
     gold = {str(q["id"]): q for q in test}
@@ -405,13 +469,14 @@ def stage_score(a, test, commit):
         sys.exit("results already present; refusing")
     S = json.load(open(f"{RD}/seeds.json"))
     LAT = json.load(open(f"{RD}/latency.json"))
-    TIM = json.load(open(f"{RD}/timing.json"))
+    TIM = json.load(open(f"{RD}/timing.json")) if os.path.exists(f"{RD}/timing.json") else None  # else filled later by --stage timing_fill
     COST = json.load(open(f"{EMBA}/answers/cost.json"))["embedders"]
     R, info = {}, {}
     for r in RUNS:
         pred = json.load(open(f"{RD}/{r}_h0.json"))
-        if pred["meta"]["pythonhashseed"] != 0 or pred["meta"]["commit"] != commit:
-            sys.exit(f"{r}: hash seed / commit mismatch ({pred['meta']})")
+        # answers come from the answer stage's commit (= the seeds stage's); scoring may run at a later commit of this branch
+        if pred["meta"]["pythonhashseed"] != 0 or pred["meta"]["commit"] != S["meta"]["commit"]:
+            sys.exit(f"{r}: hash seed / commit mismatch with seeds.json ({pred['meta']})")
         info[r] = json.load(open(f"{RD}/{r}_h0.info.json"))
         o = {}
         for q in qids:
@@ -432,7 +497,8 @@ def stage_score(a, test, commit):
     qc = lambda r: f"{qual[r]['s']:.3f} | {qual[r]['l']:.3f} | {qual[r]['r']:.3f} | {qual[r]['h5']:.3f} | {qual[r]['h10']:.3f} | {qual[r]['mrr']:.3f}"
     m = S["meta"]
     L = ["## Results", "",
-         f"Code: branch `test/final`, commit `{commit}` (every output file records it in `meta.commit` / `commit`). Log: `output/logs/test_final.log`.", "",
+         f"Code: branch `test/final`. Seeds, latency and the 7 answer runs at commit `{S['meta']['commit']}`; scoring (and the timing study rerun) at "
+         f"commit `{commit}`. Every output file records its commit in `meta.commit` / `commit`. Log: `output/logs/test_final.log`.", "",
          "### Checks", "",
          f"- KG-64 coverage: {m['coverage']['pool_chunks']:,} pool passages over the 1,400 questions, all with a record in `extract_subkgs_hard` "
          f"({m['coverage']['with_triplets']:,} with triplets); no new extraction.",
@@ -446,7 +512,7 @@ def stage_score(a, test, commit):
                      f"{t['before']['context_tokens']} → {t['after']['context_tokens']} tokens (budget {t['budget']})" for r in RUNS for t in fb_trig[r])
          + f". `prompt repack oversize` errors in the run logs: " + ", ".join(f"{r} {v}" for r, v in splits.items()) + ".",
          f"- Runs: seed docs = seeds 1400/1400 and empty answers per run: " + ", ".join(f"{r} {info[r]['seeds_match']}/{info[r]['empty']}" for r in RUNS) + ".",
-         f"- Timing study answers = main-run answers (real pipeline path vs fixed seeds): " + ", ".join(f"{r} {v}/100" for r, v in TIM["answers_equal_main_run"].items()) + ".", "",
+         timing_check_line(TIM), "",
          "### Table 1 — Setting B test, KG2RAG mode", "",
          f"Strict SAcc and LAcc over all 1,400 questions; ROUGE-2 F1 over the {len(common)} questions where all 7 runs have a justification; "
          f"Hit@5 / Hit@10 / MRR@10 of the seeds over the {m['n_answer_bearing']} answer-bearing questions (document level). Retrieval metrics for "
@@ -454,10 +520,6 @@ def stage_score(a, test, commit):
          f"| Run | Strict SAcc | LAcc | ROUGE-2 F1 (n = {len(common)}) | Hit@5 | Hit@10 | MRR@10 |", "|---|---|---|---|---|---|---|"]
     for r in ("mxbai_dense", "mxbai_bm25", "medcpt_dense", "medcpt_bm25", "minilm_dense", "minilm_bm25"):
         L.append(f"| {NAME[r]} | {qc(r)} |")
-    C = {"mxbai_dense": "mxbai", "minilm_dense": "minilm", "minilm_bm25": "minilm", "minilm_bm25s": "minilm"}
-    lx = LAT["lexical_index"]
-    extra_idx = {"mxbai_dense": "", "minilm_dense": "", "minilm_bm25": f" + {lx['rank_bm25_pickle_mb']:.0f} MB BM25 (rank_bm25 pickle)",
-                 "minilm_bm25s": f" + {lx['bm25s_index_mb']:.0f} MB BM25 (bm25s sparse index)"}
     L += ["", "### Table 2 — cost and quality", "",
           f"Parameters, dense index size (46,242-passage open corpus, float32 N × d × 4) and corpus encoding time are reused from the earlier "
           f"cost measurement (`output/bioasq/embedders/answers/cost.json`; GPU = RTX 4090; **CPU encoding time is extrapolated** from a 200-passage sample). "
@@ -469,8 +531,7 @@ def stage_score(a, test, commit):
           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in ("mxbai_dense", "minilm_dense", "minilm_bm25", "minilm_bm25s"):
         c = COST[C[r]]
-        L.append(f"| {NAME[r]} | {c['params_m']:.1f} M | {c['index_mb']:.0f} MB{extra_idx[r]} | {c['enc_cuda_corpus_min_extrap']:.1f} min / {c['enc_cpu_corpus_min_extrap']:.0f} min | "
-                 f"{LAT['arms_ms'][r]:.1f} ms | {TIM['timing'][r]['mean_s']:.2f} s | {qc(r)} |")
+        L.append(table2_row(r, qual, LAT, COST, TIM))
     L.append("")
     # internal statistics (not for the thesis table)
     def mcn(a_, b_, key="s"):
@@ -478,7 +539,7 @@ def stage_score(a, test, commit):
         do = sum(R[a_][q][key] and not R[b_][q][key] for q in qids)
         return ao, do, (binomtest(min(ao, do), ao + do, 0.5).pvalue if ao + do else 1.0)
     I = [f"# Internal statistics — final Setting B test (not for the thesis table)", "",
-         f"Commit `{commit}`. Strict SAcc, 1,400 questions, McNemar exact (two-sided).", "",
+         f"Scoring commit `{commit}`; answers at commit `{S['meta']['commit']}`. Strict SAcc, 1,400 questions, McNemar exact (two-sided).", "",
          "| Comparison | Δ (points) | arm-only / reference-only | McNemar p |", "|---|---|---|---|"]
     for lab, x, y in (("Primary: MiniLM+BM25 (rank_bm25) vs MiniLM dense only", "minilm_dense", "minilm_bm25"),
                       ("Secondary: MiniLM+BM25 (rank_bm25) vs mxbai dense only", "mxbai_dense", "minilm_bm25"),
@@ -495,7 +556,7 @@ def stage_score(a, test, commit):
           f"- mean difference {100 * dm:+.2f} points, SE {100 * se:.2f}; 90% CI [{100 * ci[0]:+.2f}, {100 * ci[1]:+.2f}] points",
           f"- p (H0: Δ ≤ −3) = {p_lo:.4f}; p (H0: Δ ≥ +3) = {p_hi:.4f}; TOST p = {max(p_lo, p_hi):.4f} → "
           f"{'equivalent within ±3 points' if max(p_lo, p_hi) < 0.05 else 'equivalence NOT shown within ±3 points'}", ""]
-    json.dump(dict(meta=dict(commit=commit), quality=qual, n_rouge_common=len(common), splits=splits,
+    json.dump(dict(meta=dict(commit=commit, answers_commit=S["meta"]["commit"]), quality=qual, n_rouge_common=len(common), splits=splits,
                    perq={r: R[r] for r in RUNS}), xopen(f"{RD}/scores.json"))
     with xopen(f"{RD}/test_final_internal_stats.md") as f:
         f.write("\n".join(I) + "\n")
@@ -506,7 +567,7 @@ def stage_score(a, test, commit):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--stage", choices=("seeds", "latency", "answers", "timing", "score"), required=True)
+    p.add_argument("--stage", choices=("seeds", "latency", "answers", "timing", "score", "timing_fill"), required=True)
     p.add_argument("--run")
     p.add_argument("--reranker", default=f"{M}/model/bge-reranker-large")
     p.add_argument("--llm_api_base", default="http://localhost:8000/v1")
@@ -515,7 +576,7 @@ def main():
     commit = git_commit()
     test = json.load(open(TEST))
     stage(f"test_final stage={a.stage} run={a.run} commit={commit}")
-    {"seeds": stage_seeds, "latency": stage_latency, "answers": stage_answers, "timing": stage_timing, "score": stage_score}[a.stage](a, test, commit)
+    {"seeds": stage_seeds, "latency": stage_latency, "answers": stage_answers, "timing": stage_timing, "score": stage_score, "timing_fill": stage_timing_fill}[a.stage](a, test, commit)
 
 
 if __name__ == "__main__":
