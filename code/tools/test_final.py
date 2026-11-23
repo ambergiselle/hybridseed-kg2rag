@@ -1,0 +1,450 @@
+"""Final Setting B TEST run (thesis tables): 7 KG2RAG runs over the 1,400 test questions, PYTHONHASHSEED 0, context-window
+fix, frozen reader; plus a CPU query-latency measurement and an end-to-end timing study. From code/ (vllm_test env):
+    python tools/test_final.py --stage seeds     # GPU encoders, no vLLM: KG coverage, seeds x2 (determinism), split bound
+    CUDA_VISIBLE_DEVICES="" python tools/test_final.py --stage latency   # CPU retrieval latency (open corpus), no vLLM
+    PYTHONHASHSEED=0 python tools/test_final.py --stage answers --run NAME   # vLLM + bge-reranker-large
+    PYTHONHASHSEED=0 python tools/test_final.py --stage timing   # vLLM: real pipeline end to end, 5 warm-up + 100 questions
+    python tools/test_final.py --stage score     # CPU: Table 1, Table 2, internal statistics
+Runs NAME: mxbai_dense, mxbai_bm25, medcpt_dense, medcpt_bm25, minilm_dense, minilm_bm25 (rank_bm25), minilm_bm25s.
+Pools: the pipeline's bioasq_candidates with data/bioasq/distractors_hard15.json; KG-64 = data/bioasq/kgs/extract_subkgs_hard
+(read only; every pool passage must have a record, else the seeds stage stops). Seeds: the pipeline's own retrievers with
+Settings.embed_model = E (HybridAlphaRetriever alpha 1 = dense; RRFRetriever = +BM25, lexical rank_bm25 or bm25s); MedCPT
+(no llama_index loader) = inner products of its query/article encoders, min-max over the pool (dense) / RRF k = 60 over
+scores_to_ranks with the pipeline's BM25Okapi pool scores (+BM25), _top_k order. Every list is derived twice (fresh index /
+fresh encoding) and must be identical; mxbai dense / +BM25 must equal the seed docs of the frozen test runs in
+output/bioasq/test/ (read only). Answers: the unchanged kg_rag_distractor.predict / process_sample with build_retriever ->
+the fixed seeds. Outputs in output/bioasq/test_final/ (never overwritten); the commit hash is in every output file.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
+import evaluate as E  # noqa: E402
+
+M = "/media/gsk/disk4t/amber/projects/KG2RAG"
+RD = f"{M}/output/bioasq/test_final"
+REP = f"{RD}/test_final.md"
+TEST = f"{M}/data/bioasq/test_1400.json"
+DIST = f"{M}/data/bioasq/distractors_hard15.json"
+HARD_KG = f"{M}/data/bioasq/kgs/extract_subkgs_hard"
+FROZEN = f"{M}/output/bioasq/test"
+OPEN = f"{M}/output/bioasq/open"
+EMBA = f"{M}/output/bioasq/embedders"
+RUNS = {"mxbai_dense": ("mxbai", "dense", None), "mxbai_bm25": ("mxbai", "rrf", "rank_bm25"),
+        "medcpt_dense": ("medcpt", "dense", None), "medcpt_bm25": ("medcpt", "rrf", "rank_bm25"),
+        "minilm_dense": ("minilm", "dense", None), "minilm_bm25": ("minilm", "rrf", "rank_bm25"),
+        "minilm_bm25s": ("minilm", "rrf", "bm25s")}
+NAME = {"mxbai_dense": "mxbai dense only", "mxbai_bm25": "mxbai+BM25 RRF", "medcpt_dense": "MedCPT dense only",
+        "medcpt_bm25": "MedCPT+BM25 RRF", "minilm_dense": "MiniLM dense only", "minilm_bm25": "MiniLM+BM25 (rank_bm25) RRF",
+        "minilm_bm25s": "MiniLM+BM25 (bm25s) RRF"}
+DECL = '"Developed on dev after the main Setting B test. Primary comparison: MiniLM+BM25 (rank_bm25) RRF vs MiniLM dense only'
+TIMING_Q = (5, 105)  # test[0:5] warm-up, test[5:105] timed
+
+
+def stage(msg):
+    print(f"[{time.strftime('%F %T')}] [PYTHONHASHSEED={os.environ.get('PYTHONHASHSEED', 'unset')}] {msg}", flush=True)
+
+
+def git_commit():
+    here = os.path.dirname(os.path.abspath(__file__))
+    git = lambda *c: subprocess.run(["git", *c], cwd=here, capture_output=True, text=True)
+    if git("diff", "--quiet", "HEAD", "--").returncode:
+        sys.exit("commit all changes before producing results")
+    return git("rev-parse", "--short", "HEAD").stdout.strip()
+
+
+def xopen(path):
+    if os.path.exists(path):
+        sys.exit(f"refusing to overwrite {path}")
+    return open(path, "x")
+
+
+# ------------------------------------------------------------------ seeds
+def stage_seeds(a, test, commit):
+    from llama_index.core import PromptTemplate, Settings, VectorStoreIndex
+    from rank_bm25 import BM25Okapi
+    from types import SimpleNamespace
+    import kg_rag_distractor as K
+    from embedders_dev import EMB, HFEnc, MedCPT
+    from retrievers import HybridAlphaRetriever, RRFRetriever, dedup_chunks, min_max_normalize, scores_to_ranks, tie_break_key, tokenize
+
+    out = f"{RD}/seeds.json"
+    if os.path.exists(out):
+        sys.exit(f"refusing to overwrite {out}")
+    if DECL not in open(REP).read():
+        sys.exit("the declaration must be at the top of the report")
+    qids = [str(q["id"]) for q in test]
+    lookup_hf, all_ids = K.load_ragmini_corpus()
+    dist = json.load(open(DIST))
+    kg = K.read_kg(HARD_KG)
+    pools, missing, n_chunks, n_trip = {}, [], 0, 0
+    for q in test:
+        cands = K.bioasq_candidates(q, lookup_hf, all_ids, 15, saved=dist)
+        for dk, ck, _ in cands:
+            n_chunks += 1
+            rec = kg.get(dk, {}).get(ck)
+            if rec is None and not os.path.exists(f"{HARD_KG}/{dk}.json"):
+                missing.append((str(q["id"]), dk, ck))
+            elif rec is None:
+                with open(f"{HARD_KG}/{dk}.json") as f:
+                    if ck not in json.load(f):
+                        missing.append((str(q["id"]), dk, ck))
+            n_trip += bool(rec)
+        _, dc, _, _ = K.build_chunks(cands, {})
+        pools[str(q["id"])] = dict(raw=list(dc), dd=dedup_chunks(dc))
+    cov = dict(pool_chunks=n_chunks, with_triplets=n_trip, missing=len(missing))
+    stage(f"KG coverage: {cov}")
+    if missing:
+        sys.exit(f"stopping: {len(missing)} pool passages have no KG-64 record in extract_subkgs_hard (first {missing[:3]})")
+
+    # worst-case reader prompt per question: the 10 longest pool passages must fit one prompt (no CompactAndRefine split)
+    K.init_models(SimpleNamespace(llm_model="meta-llama/Llama-3.1-8B-Instruct", llm_api_base="http://127.0.0.1:9/v1", llm_timeout=200,
+                                  max_tokens=256, embed_model="mixedbread-ai/mxbai-embed-large-v1", device="cuda"))
+    synth = K.get_response_synthesizer(response_mode=K.ResponseMode.COMPACT, text_qa_template=PromptTemplate(K.QA_PROMPT))
+    tok = Settings.tokenizer
+    worst, splits = [], 0
+    for q in test:
+        texts = sorted((n.text for n in pools[str(q["id"])]["dd"]), key=lambda t: -len(tok(t)))[:10]
+        texts = [t + "\n" for t in texts]
+        try:
+            synth._make_compact_text_chunks(q["body"], texts)
+        except RuntimeError:
+            splits += 1
+        worst.append(len(tok(K.QA_PROMPT.format(context_str="".join(texts), query_str=q["body"]))))
+    split_bound = dict(possible_splits=splits, worst_case_prompt_tokens_max=int(max(worst)), worst_case_mean=float(np.mean(worst)),
+                       context_budget_tokens=synth._prompt_helper._get_available_chunk_size(PromptTemplate(K.QA_PROMPT).partial_format(query_str="x")))
+    stage(f"split bound: {split_bound}")
+    if splits:
+        sys.exit("a prompt split is possible; stopping")
+
+    uniq = sorted({n.text for p in pools.values() for n in p["dd"]})
+    row = {t: i for i, t in enumerate(uniq)}
+    seeds, det = {}, {}
+    bm = {}
+    for e in ("mxbai", "medcpt", "minilm"):
+        names = [r for r, v in RUNS.items() if v[0] == e]
+        passes = []
+        for rep_ in (1, 2):
+            enc = MedCPT() if e == "medcpt" else HFEnc(EMB[e], None if e == "mxbai" else 64)
+            Qe = enc.q([q["body"] for q in test])
+            got = {r: {} for r in names}
+            if e == "medcpt":
+                Be = enc.p(uniq)
+                for j, q in enumerate(test):
+                    qid, dd = str(q["id"]), pools[str(q["id"])]["dd"]
+                    raw = [float(x) for x in Be[[row[n.text] for n in dd]] @ Qe[j]]
+                    if qid not in bm:
+                        bm[qid] = list(BM25Okapi([tokenize(n.text) for n in dd]).get_scores(tokenize(q["body"])))
+                    order = lambda sc: sorted(range(len(dd)), key=lambda i: (-sc[i], tie_break_key(q["id"], dd[i].id_)))[:10]
+                    dn = min_max_normalize(raw)
+                    got["medcpt_dense"][qid] = [[dd[i].id_, float(dn[i])] for i in order(dn)]
+                    rr = [1.0 / (60 + x) + 1.0 / (60 + y) for x, y in zip(scores_to_ranks(raw), scores_to_ranks(bm[qid]))]
+                    got["medcpt_bm25"][qid] = [[dd[i].id_, float(rr[i])] for i in order(rr)]
+            else:
+                Settings.embed_model = enc.m
+                for q in test:
+                    qid, p = str(q["id"]), pools[str(q["id"])]
+                    idx = VectorStoreIndex(p["raw"], show_progress=False)
+                    for r in names:
+                        _, kind, lex = RUNS[r]
+                        ret = (HybridAlphaRetriever(idx, p["raw"], 10, alpha=1.0, qid=q["id"]) if kind == "dense"
+                               else RRFRetriever(idx, p["raw"], 10, k=60, qid=q["id"], lexical=lex))
+                        got[r][qid] = [[n.node.id_, float(n.score)] for n in ret.retrieve(q["body"])]
+            passes.append(got)
+            del enc
+        for r in names:
+            det[r] = sum(passes[0][r][q] == passes[1][r][q] for q in qids)
+            seeds[r] = passes[0][r]
+        stage(f"{e}: determinism (pass 1 = pass 2) {[(r, det[r]) for r in names]}")
+    doc_list = lambda cids: list(dict.fromkeys(c.split("##")[0] for c in cids))
+    frozen = {}
+    for r, f in (("mxbai_dense", "test_kg_dense_hardB_entsib.json"), ("mxbai_bm25", "test_kg_rrf_hardB_entsib.json")):
+        sd = json.load(open(f"{FROZEN}/{f}"))["seed_docs"]
+        frozen[r] = sum(doc_list([c for c, _ in seeds[r][q]]) == sd[q] for q in qids)
+    stage(f"mxbai seed docs = frozen test runs: {frozen}")
+    if any(v != len(qids) for v in det.values()) or any(v != len(qids) for v in frozen.values()):
+        sys.exit("seed lists are not deterministic / do not match the frozen test runs; stopping")
+    abd = {str(q["id"]): E.answer_bearing_docs(q) for q in test}
+    lab = [q for q in qids if abd[q]]
+    seedm = {r: {q: dict(hit={str(k): E.hit_rate_at_k(doc_list([c for c, _ in seeds[r][q]][:k]), abd[q], k) for k in (1, 5, 10)},
+                         rr=E.retrieval_mrr(doc_list([c for c, _ in seeds[r][q]]), abd[q])) for q in lab} for r in RUNS}
+    json.dump(dict(meta=dict(commit=commit, coverage=cov, split_bound=split_bound, determinism=det, frozen_match=frozen, n_answer_bearing=len(lab)),
+                   seeds=seeds, seedm=seedm), xopen(out))
+    stage(f"wrote {out}")
+
+
+# ------------------------------------------------------------------ latency (CPU, open corpus)
+def stage_latency(a, test, commit):
+    import pickle
+    import torch
+    from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+    from embedders_dev import EMB
+    from lexical_dev import minrank
+    from open_step0 import load_corpus, ranked_top
+    from retrievers import BM25sScorer, tokenize
+
+    out = f"{RD}/latency.json"
+    if os.path.exists(out):
+        sys.exit(f"refusing to overwrite {out}")
+    corpus, _ = load_corpus(f"{OPEN}/corpus.jsonl")
+    ids = [c["id"] for c in corpus]
+    qs = [q["body"] for q in test[TIMING_Q[0]:TIMING_Q[1]]]
+    rb = pickle.load(open(f"{OPEN}/bm25.pkl", "rb"))
+    bs = BM25sScorer([tokenize(c["text"]) for c in corpus])
+    sz = bs.model.scores
+    lexsize = dict(rank_bm25_pickle_mb=os.path.getsize(f"{OPEN}/bm25.pkl") / 2 ** 20,
+                   bm25s_index_mb=sum(np.asarray(sz[k]).nbytes for k in ("data", "indices", "indptr")) / 2 ** 20)
+    res = {}
+    for e, P in (("mxbai", np.load(f"{OPEN}/corpus_emb.npy")), ("minilm", np.load(f"{EMBA}/cache/open_minilm.npy"))):
+        enc = HuggingFaceEmbedding(model_name=EMB[e], device="cpu")
+        enc.get_query_embedding(qs[0])
+        t = {"enc": [], "dense": [], "bm25": [], "bm25s": [], "fuse": []}
+        for qq in qs:
+            t0 = time.perf_counter(); v = np.asarray(enc.get_query_embedding(qq), dtype=np.float32); t["enc"].append(time.perf_counter() - t0)
+            t0 = time.perf_counter(); d = P @ v; ranked_top(d, ids, "x", 10); t["dense"].append(time.perf_counter() - t0)
+            if e == "minilm":
+                qt = tokenize(qq)
+                t0 = time.perf_counter(); s1 = rb.get_scores(qt); t["bm25"].append(time.perf_counter() - t0)
+                kq = [w for w in qt if w in bs.model.vocab_dict]  # = BM25sScorer.get_scores, without the list conversion
+                t0 = time.perf_counter(); s2 = bs.model.get_scores(kq); t["bm25s"].append(time.perf_counter() - t0)
+                t0 = time.perf_counter(); ranked_top(1.0 / (60 + minrank(d)) + 1.0 / (60 + minrank(s1)), ids, "x", 10); t["fuse"].append(time.perf_counter() - t0)
+        res[e] = {k: 1000 * float(np.mean(v)) for k, v in t.items() if v}
+        stage(f"latency {e}: {res[e]}")
+    arms = {"mxbai_dense": res["mxbai"]["enc"] + res["mxbai"]["dense"], "minilm_dense": res["minilm"]["enc"] + res["minilm"]["dense"],
+            "minilm_bm25": res["minilm"]["enc"] + res["minilm"]["dense"] + res["minilm"]["bm25"] + res["minilm"]["fuse"],
+            "minilm_bm25s": res["minilm"]["enc"] + res["minilm"]["dense"] + res["minilm"]["bm25s"] + res["minilm"]["fuse"]}
+    json.dump(dict(meta=dict(commit=commit, n_queries=len(qs), torch_threads=torch.get_num_threads(), questions=f"test[{TIMING_Q[0]}:{TIMING_Q[1]}]"),
+                   parts_ms=res, arms_ms=arms, lexical_index=lexsize), xopen(out))
+    stage(f"latency arms (ms/query, CPU): {arms}; lexical index {lexsize}; wrote {out}")
+
+
+# ------------------------------------------------------------------ answers
+def fixed_retriever(seeds):
+    from llama_index.core.retrievers import BaseRetriever
+    from llama_index.core.schema import NodeWithScore
+    from retrievers import dedup_chunks
+
+    class FixedSeeds(BaseRetriever):
+        def __init__(self, doc_chunks, items):
+            by = {n.id_: n for n in dedup_chunks(doc_chunks)}
+            self.items = [(by[i], s) for i, s in items]
+            super().__init__()
+
+        def _retrieve(self, query_bundle):
+            return [NodeWithScore(node=n, score=float(s)) for n, s in self.items]
+
+    return lambda name_, index, doc_chunks, top_k, *, qid, **kw: FixedSeeds(doc_chunks, seeds[str(qid)])
+
+
+def base_args(a, path, retriever="dense", lexical="rank_bm25"):
+    from types import SimpleNamespace
+    return SimpleNamespace(llm_model=a.llm_model, llm_api_base=a.llm_api_base, llm_timeout=200, max_tokens=256,
+                           embed_model="mixedbread-ai/mxbai-embed-large-v1", device="cuda", retriever=retriever, lexical=lexical, top_k=10,
+                           alpha=0.5, rrf_k=60, use_tpt=False, no_kg=False, expansion="entity+siblings",
+                           n_distractors=15, checkpoint_every=20, result_path=path, rerank_batch_size=8)
+
+
+def stage_answers(a, test, commit):
+    from FlagEmbedding import FlagReranker
+    import kg_rag_distractor as K
+
+    if os.environ.get("PYTHONHASHSEED") != "0":
+        sys.exit("run with PYTHONHASHSEED=0")
+    if a.run not in RUNS:
+        sys.exit(f"unknown run {a.run}")
+    path = f"{RD}/{a.run}_h0.json"
+    if os.path.exists(path):
+        stage(f"SKIP {a.run} (exists)")
+        return
+    if os.path.exists(path + ".partial"):
+        sys.exit(f"{path}.partial exists; inspect it, then move it away")
+    S = json.load(open(f"{RD}/seeds.json"))
+    seeds = S["seeds"][a.run]
+    args = base_args(a, path)
+    stage(f"START {a.run} ({NAME[a.run]}) on {len(test)} test questions, RERANK_BS=8 -> {path}")
+    K.init_models(args)
+    kg = K.read_kg(HARD_KG)
+    reranker = FlagReranker(model_name_or_path=a.reranker, device="cuda", batch_size=8)
+    lookup_hf, all_ids = K.load_ragmini_corpus()
+    args.saved_distractors = json.load(open(DIST))
+    K.build_retriever = fixed_retriever(seeds)
+    t0 = time.time()
+    pred = K.predict(args, test, kg, reranker, lookup_hf, all_ids)
+    pred["meta"] = dict(commit=commit, pythonhashseed=0, run=a.run, name=NAME[a.run], rerank_bs=8, split="test_1400", setting="B",
+                        mode="KG2RAG entity+siblings", context_window_fix="e063e00")
+    K.write_json(pred, path)
+    doc_list = lambda cids: list(dict.fromkeys(c.split("##")[0] for c in cids))
+    same = sum(pred["seed_docs"][str(q["id"])] == doc_list([c for c, _ in seeds[str(q["id"])]]) for q in test)
+    info = dict(run=a.run, commit=commit, seconds=round(time.time() - t0), seeds_match=same, n=len(test), empty=sum(not v for v in pred["answer"].values()))
+    json.dump(info, xopen(f"{RD}/{a.run}_h0.info.json"))
+    stage(f"DONE {a.run}: {info}")
+    if same != len(test):
+        sys.exit(3)
+
+
+# ------------------------------------------------------------------ timing study (real pipeline path)
+def stage_timing(a, test, commit):
+    from FlagEmbedding import FlagReranker
+    import kg_rag_distractor as K
+    from embedders_dev import EMB, HFEnc
+    from llama_index.core import Settings
+
+    if os.environ.get("PYTHONHASHSEED") != "0":
+        sys.exit("run with PYTHONHASHSEED=0")
+    out = f"{RD}/timing.json"
+    if os.path.exists(out):
+        sys.exit(f"refusing to overwrite {out}")
+    args = base_args(a, f"{RD}/timing_unused.json")
+    K.init_models(args)
+    kg = K.read_kg(HARD_KG)
+    reranker = FlagReranker(model_name_or_path=a.reranker, device="cuda", batch_size=8)
+    lookup_hf, all_ids = K.load_ragmini_corpus()
+    args.saved_distractors = json.load(open(DIST))
+    T, same = {}, {}
+    for r, e in (("mxbai_dense", "mxbai"), ("minilm_dense", "minilm"), ("minilm_bm25", "minilm"), ("minilm_bm25s", "minilm")):
+        _, kind, lex = RUNS[r]
+        Settings.embed_model = HFEnc(EMB[e], None if e == "mxbai" else 64).m
+        args.retriever, args.lexical = kind, lex or "rank_bm25"
+        main = json.load(open(f"{RD}/{r}_h0.json"))["answer"]
+        times, eq = [], 0
+        for i, q in enumerate(test[:TIMING_Q[1]]):
+            t0 = time.perf_counter()
+            sid, ans, sup, sd = K.process_sample(args, q, kg, reranker, lookup_hf, all_ids)
+            dt = time.perf_counter() - t0
+            if i >= TIMING_Q[0]:
+                times.append(dt)
+                eq += ans == main[str(q["id"])]
+        T[r] = dict(mean_s=float(np.mean(times)), median_s=float(np.median(times)), n=len(times))
+        same[r] = eq
+        stage(f"timing {r}: {T[r]}; answers = main run {eq}/{len(times)}")
+    json.dump(dict(meta=dict(commit=commit, pythonhashseed=0, questions=f"test[{TIMING_Q[0]}:{TIMING_Q[1]}] (test[0:{TIMING_Q[0]}] warm-up)",
+                             note="real pipeline path: pool build, VectorStoreIndex embedding of the pool with E (GPU), seed retrieval, KG expansion, "
+                                  "GraphFilter + reranker, one reader call to vLLM; one question at a time"),
+                   timing=T, answers_equal_main_run=same), xopen(out))
+
+
+# ------------------------------------------------------------------ score
+def stage_score(a, test, commit):
+    from scipy.stats import binomtest, t as tdist
+    gold = {str(q["id"]): q for q in test}
+    qids = list(gold)
+    if "## Results" in open(REP).read():
+        sys.exit("results already present; refusing")
+    S = json.load(open(f"{RD}/seeds.json"))
+    LAT = json.load(open(f"{RD}/latency.json"))
+    TIM = json.load(open(f"{RD}/timing.json"))
+    COST = json.load(open(f"{EMBA}/answers/cost.json"))["embedders"]
+    R, info = {}, {}
+    for r in RUNS:
+        pred = json.load(open(f"{RD}/{r}_h0.json"))
+        if pred["meta"]["pythonhashseed"] != 0 or pred["meta"]["commit"] != commit:
+            sys.exit(f"{r}: hash seed / commit mismatch ({pred['meta']})")
+        info[r] = json.load(open(f"{RD}/{r}_h0.info.json"))
+        o = {}
+        for q in qids:
+            ents, just = E.parse_response(pred["answer"][q])
+            s_, l_, _ = E.factoid_scores(ents, gold[q]["exact_answer"])
+            ideal = E.ideal_answer_text(gold[q].get("ideal_answer"))
+            o[q] = dict(s=s_, l=l_, r=E.SCORER.score(ideal, just)["rouge2"].fmeasure if (just and ideal) else None)
+        R[r] = o
+    splits = {r: open(f"{M}/output/logs/test_final.{r}_h0.bs8.log", errors="replace").read().count("prompt repack oversize") for r in RUNS}
+    common = [q for q in qids if all(R[r][q]["r"] is not None for r in RUNS)]
+    mean = lambda xs: sum(xs) / len(xs)
+    sm = S["seedm"]
+    qual = {r: dict(s=mean([R[r][q]["s"] for q in qids]), l=mean([R[r][q]["l"] for q in qids]), r=mean([R[r][q]["r"] for q in common]),
+                    h5=mean([sm[r][q]["hit"]["5"] for q in sm[r]]), h10=mean([sm[r][q]["hit"]["10"] for q in sm[r]]),
+                    mrr=mean([sm[r][q]["rr"] for q in sm[r]])) for r in RUNS}
+    qc = lambda r: f"{qual[r]['s']:.3f} | {qual[r]['l']:.3f} | {qual[r]['r']:.3f} | {qual[r]['h5']:.3f} | {qual[r]['h10']:.3f} | {qual[r]['mrr']:.3f}"
+    m = S["meta"]
+    L = ["## Results", "",
+         f"Code: branch `test/final`, commit `{commit}` (every output file records it in `meta.commit` / `commit`). Log: `output/logs/test_final.log`.", "",
+         "### Checks", "",
+         f"- KG-64 coverage: {m['coverage']['pool_chunks']:,} pool passages over the 1,400 questions, all with a record in `extract_subkgs_hard` "
+         f"({m['coverage']['with_triplets']:,} with triplets); no new extraction.",
+         f"- Seed lists re-derive deterministically (two independent passes, ids and scores): " + ", ".join(f"{r} {v}/1400" for r, v in m["determinism"].items())
+         + f"; mxbai dense / +BM25 seed docs = the frozen test runs in `output/bioasq/test/`: {m['frozen_match']['mxbai_dense']}/1400 / {m['frozen_match']['mxbai_bm25']}/1400.",
+         f"- Prompt splits: impossible by construction (the 10 longest passages of every pool fit one reader prompt: worst case "
+         f"{m['split_bound']['worst_case_prompt_tokens_max']} Llama tokens, context budget {m['split_bound']['context_budget_tokens']}); "
+         f"observed in the run logs: " + ", ".join(f"{r} {v}" for r, v in splits.items()) + ".",
+         f"- Runs: seed docs = seeds 1400/1400 and empty answers per run: " + ", ".join(f"{r} {info[r]['seeds_match']}/{info[r]['empty']}" for r in RUNS) + ".",
+         f"- Timing study answers = main-run answers (real pipeline path vs fixed seeds): " + ", ".join(f"{r} {v}/100" for r, v in TIM["answers_equal_main_run"].items()) + ".", "",
+         "### Table 1 — Setting B test, KG2RAG mode", "",
+         f"Strict SAcc and LAcc over all 1,400 questions; ROUGE-2 F1 over the {len(common)} questions where all 7 runs have a justification; "
+         f"Hit@5 / Hit@10 / MRR@10 of the seeds over the {m['n_answer_bearing']} answer-bearing questions (document level). Retrieval metrics for "
+         "MedCPT and MiniLM are affected by the mxbai+BM25 distractor mining.", "",
+         f"| Run | Strict SAcc | LAcc | ROUGE-2 F1 (n = {len(common)}) | Hit@5 | Hit@10 | MRR@10 |", "|---|---|---|---|---|---|---|"]
+    for r in ("mxbai_dense", "mxbai_bm25", "medcpt_dense", "medcpt_bm25", "minilm_dense", "minilm_bm25"):
+        L.append(f"| {NAME[r]} | {qc(r)} |")
+    C = {"mxbai_dense": "mxbai", "minilm_dense": "minilm", "minilm_bm25": "minilm", "minilm_bm25s": "minilm"}
+    lx = LAT["lexical_index"]
+    extra_idx = {"mxbai_dense": "", "minilm_dense": "", "minilm_bm25": f" + {lx['rank_bm25_pickle_mb']:.0f} MB BM25 (rank_bm25 pickle)",
+                 "minilm_bm25s": f" + {lx['bm25s_index_mb']:.0f} MB BM25 (bm25s sparse index)"}
+    L += ["", "### Table 2 — cost and quality", "",
+          f"Parameters, dense index size (46,242-passage open corpus, float32 N × d × 4) and corpus encoding time are reused from the earlier "
+          f"cost measurement (`output/bioasq/embedders/answers/cost.json`; GPU = RTX 4090; **CPU encoding time is extrapolated** from a 200-passage sample). "
+          f"Query latency = mean per query, batch size 1, CPU retrieval over the open corpus (query encoding + dense search + BM25 + RRF + top-10), "
+          f"{LAT['meta']['n_queries']} test questions, {LAT['meta']['torch_threads']} torch threads (`latency.json`). End-to-end time per question = timing "
+          f"study on the real pipeline path (Setting B pool, embedding of the pool on the GPU, seed retrieval, KG expansion, GraphFilter + reranker, one "
+          f"vLLM call), 100 test questions one at a time after 5 warm-up questions, mean (`timing.json`).", "",
+          "| Run | Params | Index size | Corpus encoding GPU / CPU (extrap.) | Query latency (CPU) | End-to-end / question | Strict SAcc | LAcc | ROUGE-2 F1 | Hit@5 | Hit@10 | MRR@10 |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in ("mxbai_dense", "minilm_dense", "minilm_bm25", "minilm_bm25s"):
+        c = COST[C[r]]
+        L.append(f"| {NAME[r]} | {c['params_m']:.1f} M | {c['index_mb']:.0f} MB{extra_idx[r]} | {c['enc_cuda_corpus_min_extrap']:.1f} min / {c['enc_cpu_corpus_min_extrap']:.0f} min | "
+                 f"{LAT['arms_ms'][r]:.1f} ms | {TIM['timing'][r]['mean_s']:.2f} s | {qc(r)} |")
+    L.append("")
+    # internal statistics (not for the thesis table)
+    def mcn(a_, b_, key="s"):
+        ao = sum(R[b_][q][key] and not R[a_][q][key] for q in qids)
+        do = sum(R[a_][q][key] and not R[b_][q][key] for q in qids)
+        return ao, do, (binomtest(min(ao, do), ao + do, 0.5).pvalue if ao + do else 1.0)
+    I = [f"# Internal statistics — final Setting B test (not for the thesis table)", "",
+         f"Commit `{commit}`. Strict SAcc, 1,400 questions, McNemar exact (two-sided).", "",
+         "| Comparison | Δ (points) | arm-only / reference-only | McNemar p |", "|---|---|---|---|"]
+    for lab, x, y in (("Primary: MiniLM+BM25 (rank_bm25) vs MiniLM dense only", "minilm_dense", "minilm_bm25"),
+                      ("Secondary: MiniLM+BM25 (rank_bm25) vs mxbai dense only", "mxbai_dense", "minilm_bm25"),
+                      ("Secondary: MiniLM+bm25s vs MiniLM+rank_bm25", "minilm_bm25", "minilm_bm25s")):
+        ao, do, p = mcn(x, y)
+        I.append(f"| {lab} | {100 * (qual[y]['s'] - qual[x]['s']):+.1f} | {ao} / {do} | {p:.4f} |")
+    d = np.array([R["minilm_bm25"][q]["s"] - R["mxbai_dense"][q]["s"] for q in qids], dtype=float)
+    n = len(d); dm, se = d.mean(), d.std(ddof=1) / np.sqrt(n); marg = 0.03
+    p_lo = 1 - tdist.cdf((dm + marg) / se, n - 1)
+    p_hi = tdist.cdf((dm - marg) / se, n - 1)
+    ci = (dm - tdist.ppf(0.95, n - 1) * se, dm + tdist.ppf(0.95, n - 1) * se)
+    I += ["", "TOST equivalence, MiniLM+BM25 (rank_bm25) vs mxbai dense only, margin ±3 points strict SAcc (paired per-question differences, "
+          "two one-sided paired t-tests, α = 0.05):", "",
+          f"- mean difference {100 * dm:+.2f} points, SE {100 * se:.2f}; 90% CI [{100 * ci[0]:+.2f}, {100 * ci[1]:+.2f}] points",
+          f"- p (H0: Δ ≤ −3) = {p_lo:.4f}; p (H0: Δ ≥ +3) = {p_hi:.4f}; TOST p = {max(p_lo, p_hi):.4f} → "
+          f"{'equivalent within ±3 points' if max(p_lo, p_hi) < 0.05 else 'equivalence NOT shown within ±3 points'}", ""]
+    json.dump(dict(meta=dict(commit=commit), quality=qual, n_rouge_common=len(common), splits=splits,
+                   perq={r: R[r] for r in RUNS}), xopen(f"{RD}/scores.json"))
+    with xopen(f"{RD}/test_final_internal_stats.md") as f:
+        f.write("\n".join(I) + "\n")
+    with open(REP, "a") as f:
+        f.write("\n" + "\n".join(L) + "\n")
+    print("\n".join(L)); print("\n".join(I))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--stage", choices=("seeds", "latency", "answers", "timing", "score"), required=True)
+    p.add_argument("--run")
+    p.add_argument("--reranker", default=f"{M}/model/bge-reranker-large")
+    p.add_argument("--llm_api_base", default="http://localhost:8000/v1")
+    p.add_argument("--llm_model", default="meta-llama/Llama-3.1-8B-Instruct")
+    a = p.parse_args()
+    commit = git_commit()
+    test = json.load(open(TEST))
+    stage(f"test_final stage={a.stage} run={a.run} commit={commit}")
+    {"seeds": stage_seeds, "latency": stage_latency, "answers": stage_answers, "timing": stage_timing, "score": stage_score}[a.stage](a, test, commit)
+
+
+if __name__ == "__main__":
+    main()
