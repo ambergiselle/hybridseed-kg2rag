@@ -30,6 +30,27 @@ from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 from rank_bm25 import BM25Okapi
 
 RETRIEVER_CHOICES = ("dense", "bm25", "hybrid_alpha", "rrf", "fuse_rerank")
+LEXICAL_CHOICES = ("rank_bm25", "bm25s")  # lexical scorer; "rank_bm25" (BM25Okapi) is the default and unchanged
+
+
+class BM25sScorer:
+    """Optional lexical scorer (``lexical="bm25s"``): bm25s, method "robertson", k1 = 1.5, b = 0.75, over the same
+    ``tokenize`` tokens as BM25Okapi. Robertson IDF and tf normalisation as BM25Okapi, but terms in more than half of
+    the indexed documents get IDF 0 (BM25Okapi: epsilon x mean IDF) and there is no (k1 + 1) factor; float32 scores.
+    ``get_scores`` returns one score per indexed document (query tokens outside the vocabulary score 0, as in BM25Okapi)."""
+
+    def __init__(self, corpus_tokens, k1: float = 1.5, b: float = 0.75):
+        import bm25s
+
+        self.n = len(corpus_tokens)
+        self.model = bm25s.BM25(k1=k1, b=b, method="robertson")
+        self.model.index(corpus_tokens, show_progress=False)
+
+    def get_scores(self, query_tokens):
+        known = [t for t in query_tokens if t in self.model.vocab_dict]
+        if not known:
+            return [0.0] * self.n
+        return [float(x) for x in self.model.get_scores(known)]
 
 
 def tokenize(text: str) -> List[str]:
@@ -85,7 +106,7 @@ class _DenseAndBM25Base(BaseRetriever):
     retriever ranks the same set of unique chunks. ``qid`` seeds the tie-breaker.
     """
 
-    def __init__(self, index, doc_chunks: List[TextNode], top_k: int, qid=""):
+    def __init__(self, index, doc_chunks: List[TextNode], top_k: int, qid="", lexical: str = "rank_bm25"):
         self.doc_chunks = dedup_chunks(doc_chunks)
         self.top_k = top_k
         self.qid = qid
@@ -93,7 +114,12 @@ class _DenseAndBM25Base(BaseRetriever):
         self.dense_retriever = VectorIndexRetriever(
             index=index, similarity_top_k=len(self.doc_chunks)
         )
-        self.bm25 = BM25Okapi([tokenize(node.text) for node in self.doc_chunks])
+        if lexical == "rank_bm25":
+            self.bm25 = BM25Okapi([tokenize(node.text) for node in self.doc_chunks])
+        elif lexical == "bm25s":
+            self.bm25 = BM25sScorer([tokenize(node.text) for node in self.doc_chunks])
+        else:
+            raise ValueError(f"Unknown lexical scorer: {lexical}. Choose from {LEXICAL_CHOICES}.")
         super().__init__()
 
     def dense_scores(self, query_str: str) -> List[float]:
@@ -124,8 +150,8 @@ class _DenseAndBM25Base(BaseRetriever):
 class HybridAlphaRetriever(_DenseAndBM25Base):
     """score = alpha * minmax(dense) + (1 - alpha) * minmax(bm25)."""
 
-    def __init__(self, index, doc_chunks, top_k, alpha: float, qid=""):
-        super().__init__(index, doc_chunks, top_k, qid=qid)
+    def __init__(self, index, doc_chunks, top_k, alpha: float, qid="", lexical: str = "rank_bm25"):
+        super().__init__(index, doc_chunks, top_k, qid=qid, lexical=lexical)
         self.alpha = alpha
 
     def _retrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
@@ -152,8 +178,8 @@ class RRFRetriever(_DenseAndBM25Base):
       4. ``return self._top_k(rrf_scores)``
     """
 
-    def __init__(self, index, doc_chunks, top_k, k: int = 60, qid=""):
-        super().__init__(index, doc_chunks, top_k, qid=qid)
+    def __init__(self, index, doc_chunks, top_k, k: int = 60, qid="", lexical: str = "rank_bm25"):
+        super().__init__(index, doc_chunks, top_k, qid=qid, lexical=lexical)
         self.k = k
 
     def _retrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
@@ -219,17 +245,18 @@ def build_retriever(
     alpha: float = 0.5,
     rrf_k: int = 60,
     reranker=None,
+    lexical: str = "rank_bm25",
 ) -> BaseRetriever:
     """``qid`` (the question ID) seeds the deterministic tie-breaker in every top-k.
     ``reranker`` (a FlagReranker) is required for ``fuse_rerank`` only."""
     if name == "dense":
         return HybridAlphaRetriever(index, doc_chunks, top_k, alpha=1.0, qid=qid)
     if name == "bm25":
-        return HybridAlphaRetriever(index, doc_chunks, top_k, alpha=0.0, qid=qid)
+        return HybridAlphaRetriever(index, doc_chunks, top_k, alpha=0.0, qid=qid, lexical=lexical)
     if name == "hybrid_alpha":
-        return HybridAlphaRetriever(index, doc_chunks, top_k, alpha=alpha, qid=qid)
+        return HybridAlphaRetriever(index, doc_chunks, top_k, alpha=alpha, qid=qid, lexical=lexical)
     if name == "rrf":
-        return RRFRetriever(index, doc_chunks, top_k, k=rrf_k, qid=qid)
+        return RRFRetriever(index, doc_chunks, top_k, k=rrf_k, qid=qid, lexical=lexical)
     if name == "fuse_rerank":
         if reranker is None:
             raise ValueError("fuse_rerank needs a reranker")

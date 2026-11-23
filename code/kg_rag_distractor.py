@@ -38,7 +38,7 @@ from llama_index.core.schema import TextNode
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.openai_like import OpenAILike
 from pools import build_pool, get_distractors
-from retrievers import RETRIEVER_CHOICES, build_retriever
+from retrievers import LEXICAL_CHOICES, RETRIEVER_CHOICES, build_retriever
 from tqdm import tqdm
 from util.kg_post_processor import (
     GraphFilterPostProcessor,
@@ -220,6 +220,7 @@ def process_sample(args, sample, kg, reranker, passage_lookup, all_passage_ids):
         alpha=args.alpha,
         rrf_k=args.rrf_k,
         reranker=reranker,  # used by --retriever fuse_rerank only
+        lexical=getattr(args, "lexical", "rank_bm25"),  # --lexical (default rank_bm25)
     )
     seed_doc_keys = ordered_unique_doc_keys(retriever.retrieve(question))
 
@@ -370,6 +371,12 @@ def parse_args():
     # Retrieval arguments: retriever, top_k, alpha, rrf_k, use_tpt, no_kg
     g = p.add_argument_group("retrieval")
     g.add_argument("--retriever", choices=RETRIEVER_CHOICES, default="dense")
+    g.add_argument(
+        "--lexical",
+        choices=LEXICAL_CHOICES,
+        default="rank_bm25",
+        help="Lexical scorer for bm25 / hybrid_alpha / rrf (default rank_bm25 = BM25Okapi; bm25s = bm25s robertson)",
+    )
     g.add_argument(
         "--expansion",
         choices=["title", "entity", "entity+siblings"],
