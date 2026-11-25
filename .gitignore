@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Local models (download separately, see README)
+model/
+
+# Large raw data and run checkpoints
+*.partial
+*.log
+nohup.out
+
+# Local archive of old experiments and scratch code
+_archive/
+data/bioasq/kgs/
+data/ragmini/
+
+# Experiment outputs, logs and server files (kept on disk, not in git)
+output/
+logs/
+vllm.log
+
+# Local instructions and secrets
+CLAUDE.md
+.env
+.env.*
+*.key
+.reader_key
+*_key
+*.token
+
+# BioASQ question files (BioASQ terms: download them yourself; rebuilt by code/preprocess/make_splits.py)
+data/bioasq/factoid.json
+data/bioasq/dev_200.json
+data/bioasq/test_1400.json
+data/bioasq/training13b*.json
