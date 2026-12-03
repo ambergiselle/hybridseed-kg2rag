@@ -34,33 +34,6 @@ def ngram_overlap(span,sent,n=3):
     overlap = span_tokens.intersection(sent_tokens)
     return float((len(overlap)+0.01)/(len(span_tokens)+0.01))
 
-class RerankPostProcessor(BaseNodePostprocessor):
-    """Plain rerank (no KG): score (query, chunk text) with the reranker and keep the top-k.
-
-    Mirrors GraphFilterPostProcessor's no-KG fallback so the plain-RAG ablation
-    uses the same reranker scoring as KG2RAG.
-    """
-
-    reranker: FlagReranker = Field
-    topk: int = Field
-
-    @classmethod
-    def class_name(cls) -> str:
-        return "RerankPostProcessor"
-
-    def _postprocess_nodes(
-        self,
-        nodes: List[NodeWithScore],
-        query_bundle: Optional[QueryBundle] = None,
-    ) -> List[NodeWithScore]:
-        if len(nodes) == 0:
-            return nodes
-        scores = self.reranker.compute_score([(query_bundle.query_str, node.node.text) for node in nodes])
-        if not isinstance(scores, list):  # FlagReranker returns a float for a single pair
-            scores = [scores]
-        sorted_seqs = sorted(range(len(scores)), key=lambda x: scores[x], reverse=True)
-        return [nodes[sorted_seqs[i]] for i in range(min(self.topk, len(sorted_seqs)))]
-
 class NaivePostprocessor(BaseNodePostprocessor):
     """Naive Node Postprocessor."""
 
@@ -125,10 +98,10 @@ class KGRetrievePostProcessor(BaseNodePostprocessor):
     ents: Set[str] = Field
     doc2kg: Dict[str,Dict[str,List[List[str]]]] = Field
     chunks_index: Dict[str,Dict[str,str]] = Field
-    # "title": original KG2RAG (triplet h/t must equal a doc key, as in HotpotQA titles).
-    # "entity": link chunks that share a normalised triplet entity (see entity_expand).
-    # "entity+siblings": title-mode additions (doc siblings) plus entity-linked chunks.
-    expansion: str = Field(default="title")
+    # "entity+siblings" (the only mode): the additions of KG2RAG's original expansion (_title_expand; on BioASQ only
+    # its sibling step fires, because triplet entities never equal the URL doc keys) plus the chunks that share a
+    # normalised triplet entity with a seed (entity_expand); see merge_expansions.
+    expansion: str = Field(default="entity+siblings")
     hub_frac: float = Field(default=0.3)
 
     @classmethod
@@ -141,13 +114,9 @@ class KGRetrievePostProcessor(BaseNodePostprocessor):
         query_bundle: Optional[QueryBundle] = None,
     ) -> List[NodeWithScore]:
         """Postprocess nodes"""
-        if self.expansion == "title":
-            return self._title_expand(nodes)
-        if self.expansion == "entity":
-            return entity_expand(self, nodes)
-        if self.expansion == "entity+siblings":
-            return merge_expansions(nodes, self._title_expand(nodes), entity_expand(self, nodes))
-        raise ValueError(f"unknown expansion mode: {self.expansion}")
+        if self.expansion != "entity+siblings":
+            raise ValueError(f"unknown expansion mode: {self.expansion} (only 'entity+siblings')")
+        return merge_expansions(nodes, self._title_expand(nodes), entity_expand(self, nodes))
 
     def _title_expand(self, nodes: List[NodeWithScore]) -> List[NodeWithScore]:
         """Original KG2RAG expansion (unchanged). On BioASQ only its sibling step fires:
