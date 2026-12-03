@@ -2,80 +2,84 @@
 
 Final-year thesis code, built on [KG²RAG](https://github.com/nju-websoft/KG2RAG) (Zhu et al., NAACL 2025).
 
-KG²RAG answers a question in three steps: it retrieves a few *seed chunks* with a dense embedder, uses a knowledge
-graph (KG) to pull in related chunks, and filters and orders that context before the LLM writes the answer. This
-project adapts KG²RAG to biomedical factoid QA (BioASQ) and studies the **seed retrieval** step: three dense
-embedders (mxbai, MedCPT, MiniLM), BM25, and a static **dense + BM25 hybrid fused with Reciprocal Rank Fusion (RRF)**.
-The KG steps, reranker and reader are the same for every configuration.
+KG²RAG answers a question in three steps: it retrieves a few *seed chunks*, uses a knowledge graph (KG) to pull in
+related chunks, and filters and orders that context before an LLM writes the answer. This project adapts KG²RAG to
+biomedical factoid QA (BioASQ 13b) with **open retrieval** over a 46,242-passage corpus, and studies the seed step.
+The proposed method is a small dense encoder fused with BM25: **MiniLM + BM25 (bm25s) with Reciprocal Rank Fusion**.
+It is compared with BM25 only and with three dense encoders (mxbai-embed-large, MedCPT, MiniLM), each alone and fused
+with BM25. The KG steps, reranker and reader are the same for every configuration.
 
-Results are reported in two settings:
-
-* **Open retrieval** (main): seeds are retrieved from a shared corpus of 46,242 passages (rag-mini-bioasq plus every
-  BioASQ gold snippet).
-* **Setting B** (hard distractors): each question's pool is its gold snippets plus 15 hard distractors mined from
-  rag-mini-bioasq with BM25 and mxbai, after leakage filters.
-
-## Method
+## Overview of the pipeline
 
 ![KG2RAG framework](framework.jpg)
-*KG²RAG framework (figure from the original paper). This work changes the semantic (seed) retrieval stage.*
+*KG²RAG framework (figure from the original KG²RAG repository). This work changes the semantic (seed) retrieval stage.*
 
-Per question:
+Per question (`code/retrievers.py`, `code/pipeline.py`):
 
-1. **Candidate pool.** Open retrieval: the union of the 7 configurations' top-20 passages from the corpus (one shared
-   pool per question). Setting B: gold snippets + 15 hard distractors (`data/bioasq/distractors_hard15.json`).
-2. **Seed retrieval** (top 10). Dense: `mixedbread-ai/mxbai-embed-large-v1`, MedCPT
-   (`ncbi/MedCPT-Query-Encoder` / `ncbi/MedCPT-Article-Encoder`) or `sentence-transformers/all-MiniLM-L6-v2`.
-   Lexical: BM25 (`rank_bm25` BM25Okapi, or `bm25s` Robertson; k1 1.5, b 0.75). Hybrid: RRF (k = 60) of the dense
-   and BM25 rankings. Ties are broken by an MD5 hash of (question id, chunk id), so rankings never depend on pool
-   order.
-3. **KG expansion** (*entity+siblings*): sibling chunks of the same PubMed article, plus chunks that share a normalised
-   triplet entity with a seed. Triplets come from **KG-64** extraction (Llama-3.1-8B-Instruct, one call per passage,
-   at most 64 output tokens).
-4. **Graph filter** with `BAAI/bge-reranker-large` (as in KG²RAG).
+1. **Seed retrieval over the open corpus** (top 10). Dense: cached corpus embeddings · query embedding
+   (`mixedbread-ai/mxbai-embed-large-v1`, `ncbi/MedCPT-Query-Encoder` / `-Article-Encoder`,
+   `sentence-transformers/all-MiniLM-L6-v2`). BM25: `bm25s`, Robertson, k1 1.5, b 0.75. Hybrid: RRF with k = 60 over the
+   dense and BM25 ranks. Ties are broken by an MD5 hash of (question id, passage id), so a ranking never depends on
+   corpus order.
+2. **Shared candidate pool**: the union of the 7 configurations' top-20 (about 51 passages per question), so every
+   configuration's KG steps see the same candidates.
+3. **KG expansion (entity+siblings)**: unretrieved sibling chunks of the highly related seed documents (KG²RAG's own
+   step), plus pool chunks that share a normalised triplet entity with a seed. Triplets come from **KG-64** extraction
+   (Llama-3.1-8B-Instruct, one call per passage, at most 64 output tokens; `code/preprocess/extract_kg64.py`).
+4. **Graph filter** (KG²RAG's maximum-spanning-tree filter) with `BAAI/bge-reranker-large`, then context ordering.
 5. **Reader**: Llama-3.1-8B-Instruct served by vLLM (temperature 0, 256 output tokens) answers with up to 5 ranked
    entities and a justification. The prompt budget equals vLLM's context (8,128 = 8,192 − 64 tokens, counted with the
-   Llama tokenizer), so the context is never split. If a final context still does not fit, the overflow fallback
-   drops the lowest-reranked chunk(s) and logs it. `PYTHONHASHSEED=0` is set for every run, so the KG steps
-   (Python set and dict order) are deterministic.
+   Llama tokenizer), so a context is never split; if it still does not fit, the **overflow fallback** drops the
+   lowest-reranked chunk(s) and logs it. `PYTHONHASHSEED=0` makes the KG steps (Python set and dict order)
+   deterministic.
 
-**Metrics** (`code/evaluate.py`, `code/tools/score_final.py`):
-* Strict SAcc and LAcc: the top-1 entity, or any of the top 5, contains a gold answer synonym.
-* ROUGE-2 F1: the justification against the BioASQ ideal answer, over the questions where every run has a
-  justification.
-* Seed Hit@5, Hit@10 and MRR@10 over answer-bearing passages. Open retrieval: corpus passages that contain a gold
-  snippet and an exact answer. Setting B: documents with an answer-bearing snippet.
-* McNemar (strict SAcc) and TOST equivalence tests are in the test drivers' internal statistics.
+**Metrics** (`code/evaluate.py`, `code/scoring.py`): strict SAcc and LAcc (the top-1 entity, or any of the top 5,
+contains a gold synonym) over all 1,400 test questions; ROUGE-2 F1 of the justification against the BioASQ ideal
+answer, over the 837 questions where every configuration has a justification; seed Hit@5, Hit@10 and MRR@10 over the
+1,102 questions with at least one answer-bearing corpus passage. Statistics on strict SAcc (`code/stats.py`): McNemar
+(exact, two-sided) and TOST equivalence (±3 points).
 
-## Repository structure
+## Results (test set, 1,400 questions; thesis Chapter 5)
 
-```
-code/
-  kg_rag_distractor.py   pipeline: pool -> seed retrieval -> KG expansion -> graph filter -> reader
-  retrievers.py          seed retrievers: dense, bm25 (rank_bm25 / bm25s), rrf
-  pools.py               candidate pools and node keys
-  open_corpus.py         open corpus, passage labels, corpus-level ranking, KG-64 lookup
-  embedders.py           mxbai / MiniLM / MedCPT encoders
-  evaluate.py            SAcc, LAcc, ROUGE-2, Hit@k, MRR
-  util/                  KG expansion, graph filter, response synthesis (from KG²RAG)
-  preprocess/            dev/test split, hard-distractor mining, KG-64 extraction, KG coverage check
-  tools/
-    test_open7.py        final open-retrieval test (7 configurations) + cost / latency / statistics
-    test_open.py         first open-retrieval test (3 configurations); test labels used by test_open7
-    test_final.py        final Setting B test (7 configurations) + cost / latency / statistics
-    test_open7_stats2.py extra McNemar / TOST for test_open7
-    dev_final.py         dev-set counterpart of both tests (same seed rules and answer arguments)
-    score_final.py       tables from saved runs (strict SAcc, LAcc, ROUGE-2, Hit@5/10, MRR@10)
-    build_open_corpus.py open corpus, labels, embeddings and BM25 index
-    hard_distractor_check.py  Setting B checks on dev
-  tests/                 unit tests for the KG expansion
-scripts/                 detached drivers of the test runs (start/stop vLLM, md5 checks, logs)
-data/bioasq/             dev/test question-ID lists, hard distractors (question files and KGs are not tracked)
-```
+From `output/bioasq/test_open_bm25s/test_open_bm25s.md` (regenerated exactly by `scripts/reproduce_tables.py`).
+
+| Configuration | SAcc | LAcc | ROUGE-2 F1 | Hit@5 | Hit@10 | MRR@10 | Params | Query latency (CPU) | End-to-end / question |
+|---|---|---|---|---|---|---|---|---|---|
+| 1. BM25 only (bm25s) | 0.486 | 0.568 | 0.229 | 0.800 | 0.881 | 0.635 | 0 | 0.4 ms | 1.95 s |
+| 2. mxbai dense only | 0.491 | 0.587 | 0.239 | 0.838 | 0.906 | 0.695 | 335.1 M | 114.0 ms | 2.00 s |
+| 3. mxbai + BM25 (bm25s) RRF | 0.501 | 0.586 | 0.233 | 0.854 | 0.911 | 0.698 | 335.1 M | | |
+| 4. MedCPT dense only | 0.494 | 0.570 | 0.225 | 0.789 | 0.871 | 0.617 | 219.0 M | 85.3 ms | 2.01 s |
+| 5. MedCPT + BM25 (bm25s) RRF | 0.496 | 0.579 | 0.224 | 0.844 | 0.912 | 0.673 | 219.0 M | | |
+| 6. MiniLM dense only | 0.481 | 0.568 | 0.229 | 0.766 | 0.843 | 0.613 | 22.7 M | 70.9 ms | 1.94 s |
+| **7. MiniLM + BM25 (bm25s) RRF (proposed)** | **0.496** | **0.589** | 0.237 | 0.825 | 0.904 | 0.658 | 22.7 M | 83.2 ms | 2.03 s |
+
+Pre-declared comparisons (strict SAcc): **7 vs 2** (primary) is equivalent within ±3 points (TOST p = 0.0001;
+difference +0.43 points, 90% CI −0.74 to +1.59; McNemar 52 / 46, p = 0.61), with about 15× fewer encoder parameters;
+**7 vs 6** (secondary): +1.4 points, McNemar 56 / 36, p = 0.047. Cost columns (index size, corpus encoding time) and all
+tables are in the report; the statistics are in `test_open_bm25s_internal_stats.md`.
+
+## Which commits produced the thesis results
+
+| What | Branch / commit |
+|---|---|
+| Open-retrieval test run (Chapter 5): seeds, KG-64 extraction, 7 answer runs, timing, latency, scoring | `test/open-bm25s` **`69f271b`** (code `3b731a4` `code/tools/test_open_bm25s.py`, chain script `69f271b`) |
+| Pipeline used by that run (KG steps, reader, context-window fix, overflow fallback; unchanged from `26848f3` to `3b731a4`) | `test/final` `26848f3` |
+| KG-64 extractor | `ce5ca3b` |
+| Report and statistics | `40f223c`; post-hoc comparisons 7 vs 3 and 7 vs 5 `d304dd0` / `96ca99a` |
+| **Appendix, Setting B (hard distractors)** — produced with **rank_bm25** (BM25Okapi) | `test/final` `dc2cf95` (pipeline `26848f3`) |
+
+The appendix Setting B results used `rank_bm25` (BM25Okapi) as the BM25 implementation. This branch keeps only the final pipeline, with `bm25s` as the only BM25; to inspect or rerun Setting B,
+check out `26848f3` / `dc2cf95`.
+
+This branch (`final`) is the same method with the code of the experiments that did not make it into the thesis
+removed (rank_bm25, Setting A/B pools, plain RAG mode, title-only and entity-only expansion, DAT-select, SPLADE, fusion
+sweeps, k-sensitivity, fuse-then-rerank, KG-guided seeding, the Qwen reader) and the run tool split into readable
+modules. Checks that it is the same method (CPU, see "Verification"): the tables regenerate exactly; the corpus and
+labels rebuild byte for byte; the pool KG equals the run's; the KG2RAG contexts of old and new code are identical.
 
 ## Setup
 
-Tested with Python 3.10, CUDA 12.1, one RTX 4090 (24 GB), in a single environment:
+Tested with Python 3.10, CUDA 12.1 and one RTX 4090 (24 GB), in a single environment:
 
 ```bash
 conda create -n kg2rag python=3.10 && conda activate kg2rag
@@ -84,140 +88,140 @@ pip install vllm==0.6.6 -r requirements.txt
 huggingface-cli download BAAI/bge-reranker-large --local-dir model/bge-reranker-large
 ```
 
-Reader and KG extractor (Llama-3.1-8B-Instruct needs Hugging Face access approval). The drivers start and stop vLLM
-themselves with this command:
+The reader and the KG extractor are Llama-3.1-8B-Instruct (needs Hugging Face access approval), served by vLLM:
 
 ```bash
 vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000 --max-model-len 8192 \
     --gpu-memory-utilization 0.72 --max-num-seqs 16 --enforce-eager
 ```
 
+`data/`, `model/` and `output/` are read from the repository root, or from `$KG2RAG_ROOT` if it is set.
+
 ## Data
 
-* **BioASQ 13b.** The questions are the 1,600 factoid questions of the BioASQ Task 13b training data. They are not
-  redistributed here. Register at http://participants-area.bioasq.org, download the Task 13b training set
-  (`training13b.json`), and build the question files from it and the committed ID lists
-  (`data/bioasq/dev_ids.txt`, `data/bioasq/test_ids.txt`):
+* **BioASQ 13b** (not redistributed). Register at http://participants-area.bioasq.org, download the Task 13b training
+  set and build the question files from it and the committed ID lists (`data/bioasq/dev_ids.txt`, `test_ids.txt`):
 
   ```bash
-  cd code/preprocess
-  python make_splits.py --bioasq /path/to/training13b.json   # writes data/bioasq/factoid.json, dev_200.json, test_1400.json
+  python code/preprocess/make_splits.py --bioasq /path/to/training13b.json
+  # -> data/bioasq/factoid.json, dev_200.json, test_1400.json
   ```
 
   md5 of the files used in the thesis: `factoid.json` baf92349719103ac45ad9a12e08243d6, `dev_200.json`
   ec900b55fc49138a991ddddf78d97beb, `test_1400.json` 28464b74fedb3e5674db31c3e61b7875.
-* **rag-mini-bioasq.** Nothing to place by hand. Every script loads
-  [`rag-datasets/rag-mini-bioasq`](https://huggingface.co/datasets/rag-datasets/rag-mini-bioasq) (`text-corpus`)
-  through `datasets.load_dataset` into the Hugging Face cache (`~/.cache/huggingface/datasets`, or `HF_HOME`). To
-  run offline, download it once and set `HF_DATASETS_OFFLINE=1`. `data/ragmini/` is not used.
-* **Setting B distractors.** `data/bioasq/distractors_hard15.json` (and `_sources.json`) are included. To mine them
-  again (needs vLLM for the answerability filter):
-  `cd code/preprocess && python make_hard_distractors.py --out <new file>`.
-* **KGs** (`data/bioasq/kgs/`, not tracked). Setting B needs `extract_subkgs_hard/`: with vLLM running,
-  `cd code/preprocess && python extract_kg_bioasq_kg64.py --split dev` (and `--split test`), then
-  `python check_kg_coverage.py --split test`. For open retrieval, `scripts/test_open7_driver.sh` extracts every pool
-  passage that has no record yet into `extract_subkgs_open_test/`.
-* **Open corpus** (`output/bioasq/open/`, `output/bioasq/embedders/cache/`):
-  `cd code && python tools/build_open_corpus.py`.
+* **rag-mini-bioasq** is loaded by `datasets` from the Hugging Face hub
+  ([`rag-datasets/rag-mini-bioasq`](https://huggingface.co/datasets/rag-datasets/rag-mini-bioasq), `text-corpus`).
+* **Open corpus and labels** (CPU): `python code/preprocess/build_open_corpus.py` → `output/bioasq/open/`.
+* **Corpus embeddings** (GPU, about 10 min): `python code/preprocess/encode_corpus.py`.
+* **KG-64**: `code/run_test.py --stage kg` extracts every pool passage that has no record yet into a new folder under
+  `data/bioasq/kgs/` (vLLM running). No script ever overwrites a KG file or an output.
 
-Run everything from `code/`. Outputs go to `output/` (not tracked). No script overwrites an existing output.
+## Reproducing the tables (CPU, no GPU)
 
-## Reproducing the results
-
-The tables below are reproduced by rescoring the saved runs: the answer and seed files of the final test runs in
-`output/bioasq/test_open7/` and `output/bioasq/test_final/`, which are not tracked in git. On CPU this takes a few
-seconds and reproduces every cell exactly:
+The Chapter 5 tables are regenerated from the stored outputs of the thesis run (`output/bioasq/test_open_bm25s/`:
+answers `*_h0.json`, `seeds.json`, `latency.json`, `timing.json`; plus `test_1400.json`, the test labels, the corpus and
+`cost.json`). These run outputs, the labels and the corpus are not in the public repository (BioASQ data is not
+redistributed), so the check needs a local copy of the thesis run; the numbers it checks are those in the table above:
 
 ```bash
-cd code
-python tools/score_final.py --setting open --run_dir ../output/bioasq/test_open7 --split test   # open retrieval
-python tools/score_final.py --setting B    --run_dir ../output/bioasq/test_final --split test   # Setting B
+python scripts/reproduce_tables.py --check
 ```
 
-The full runs (seed retrieval, KG-64 extraction of the open pools, the 7 answer runs per setting, latency and timing
-studies, statistics) were produced with the detached drivers in `scripts/`: `test_open_driver.sh` then
-`test_open7_driver.sh` (open retrieval) and `test_final_driver.sh` / `test_final_timing_driver.sh` (Setting B). Each
-driver starts and stops vLLM, sets `PYTHONHASHSEED=0` and logs to `output/logs/`. The drivers keep the audit checks of
-those runs (for example, comparisons with earlier outputs), so they are a record of how the results were made rather
-than a one-step rerun.
+This prints Tables 5.1, 5.2, 5.3 and the statistics and checks every line against the thesis run's report and stats file
+(`output/bioasq/test_open_bm25s/`); it takes a few seconds.
 
-The dev-set counterpart of both tests is `tools/dev_final.py`: same configurations, seed rules and answer arguments
-on `dev_200.json`. Its seeds stage re-derives the dev seeds and checks them against the saved dev runs.
+## Demo (one question)
 
-## Results (test set, 1,400 questions, KG²RAG mode)
+With vLLM running (see Setup):
 
-### Open retrieval (`output/bioasq/test_open7/`)
+```bash
+python scripts/demo.py --qid 6028183e1cb411341a0000f1             # a BioASQ dev/test question: also shows the gold answer
+python scripts/demo.py "Which gene is mutated in cystic fibrosis?" # any question
+```
 
-One shared pool per question (the union of the 7 configurations' top-20). Strict SAcc and LAcc over all 1,400
-questions. ROUGE-2 F1 over the 834 questions where all 7 runs have a justification. Hit@5, Hit@10 and MRR@10 of the
-seeds (passage level) over the 1,102 questions with at least one containment answer-bearing passage.
+It runs the proposed MiniLM + BM25 (bm25s) RRF seed retrieval over the corpus and KG2RAG on the question, and prints
+the seeds, the KG expansion, the context passed to the reader and the answer.
 
-| Run | Strict SAcc | LAcc | ROUGE-2 F1 | Hit@5 | Hit@10 | MRR@10 |
-|---|---|---|---|---|---|---|
-| mxbai dense only | 0.496 | 0.588 | 0.234 | 0.838 | 0.906 | 0.695 |
-| mxbai+BM25 (rank_bm25) RRF | 0.500 | 0.579 | 0.230 | 0.826 | 0.892 | 0.676 |
-| MedCPT dense only | 0.494 | 0.567 | 0.228 | 0.789 | 0.871 | 0.617 |
-| MedCPT+BM25 (rank_bm25) RRF | 0.489 | 0.564 | 0.227 | 0.809 | 0.894 | 0.657 |
-| MiniLM dense only | 0.484 | 0.572 | 0.232 | 0.766 | 0.843 | 0.613 |
-| MiniLM+BM25 (rank_bm25) RRF | 0.496 | 0.585 | 0.225 | 0.802 | 0.877 | 0.644 |
-| MiniLM+BM25 (bm25s) RRF | 0.499 | 0.591 | 0.235 | 0.825 | 0.904 | 0.658 |
+## Rerunning the whole test
 
-### Setting B, hard distractors (`output/bioasq/test_final/`)
+```bash
+setsid nohup bash scripts/run_test.sh test_open_rerun >> output/logs/run_test.log 2>&1 < /dev/null &
+```
 
-Strict SAcc and LAcc over all 1,400 questions. ROUGE-2 F1 over the 899 questions where all 7 runs have a
-justification. Hit@5, Hit@10 and MRR@10 of the seed documents over the 1,085 questions with an answer-bearing
-document.
+`scripts/run_test.sh` runs every stage of `code/run_test.py` (seeds → KG-64 → 7 answer runs → timing → cost → latency →
+score), starts and stops vLLM, sets `PYTHONHASHSEED=0`, and writes to `output/bioasq/test_open_rerun/` (never over an
+existing run). It needs the whole GPU; in the thesis run the 7 answer runs alone took 6.2 hours.
 
-| Run | Strict SAcc | LAcc | ROUGE-2 F1 | Hit@5 | Hit@10 | MRR@10 |
-|---|---|---|---|---|---|---|
-| mxbai dense only | 0.514 | 0.601 | 0.241 | 0.909 | 0.959 | 0.790 |
-| mxbai+BM25 RRF | 0.499 | 0.588 | 0.240 | 0.858 | 0.932 | 0.752 |
-| MedCPT dense only | 0.525 | 0.604 | 0.245 | 0.919 | 0.967 | 0.769 |
-| MedCPT+BM25 RRF | 0.509 | 0.599 | 0.240 | 0.856 | 0.935 | 0.732 |
-| MiniLM dense only | 0.510 | 0.605 | 0.250 | 0.903 | 0.964 | 0.763 |
-| MiniLM+BM25 (rank_bm25) RRF | 0.509 | 0.606 | 0.243 | 0.853 | 0.931 | 0.722 |
-| MiniLM+BM25 (bm25s) RRF | 0.507 | 0.599 | 0.240 | 0.892 | 0.950 | 0.743 |
+## Repository structure
 
-### Cost (open retrieval, `test_open7`)
+```
+code/
+  retrievers.py          the 7 seed configurations: bm25s, RRF, MD5 tie-break, shared pool, seed scores
+  embedders.py           mxbai / MedCPT / MiniLM encoders
+  corpus.py              paths, questions, open corpus, passage labels, KG-64 store (folder lookup)
+  pipeline.py            KG2RAG: KG expansion, graph filter, ordering, overflow fallback, reader
+  evaluate.py            SAcc, LAcc, ROUGE-2
+  scoring.py             tables and statistics of a run
+  stats.py               McNemar and TOST
+  run_test.py            the full open-retrieval test, stage by stage
+  util/                  KG expansion, graph filter, response synthesis (from KG²RAG)
+  preprocess/
+    make_splits.py       BioASQ question files from the BioASQ 13b training file and the ID lists
+    build_open_corpus.py open corpus and passage labels
+    encode_corpus.py     dense corpus embeddings
+    extract_kg64.py      KG-64 triplet extraction (vLLM)
+  tests/                 unit tests (python -m pytest code/tests -q)
+scripts/
+  demo.py                one question through the proposed method
+  reproduce_tables.py    Chapter 5 tables from the stored outputs (CPU)
+  run_test.sh            detached driver of the whole test
+data/bioasq/             dev/test question-ID lists (question files and KGs are not tracked)
+output/bioasq/test_open_bm25s/  report, statistics, latency and timing of the thesis run (thesis repository only)
+```
 
-* Params, index size and corpus encoding: 46,242-passage corpus, float32; GPU = RTX 4090; the CPU encoding time is
-  extrapolated from a 200-passage sample; MedCPT counts the query and article encoders.
-* Query latency: mean per query, batch size 1, on the CPU (16 threads), covering query encoding, dense search,
-  BM25 and RRF; 100 test questions.
-* End-to-end: mean per question over 100 test questions after 5 warm-up questions (live retrieval, KG steps,
-  reranker, one vLLM call).
+## Verification
 
-| Run | Params | Index size | Corpus encoding GPU / CPU | Query latency (CPU) | End-to-end / question |
-|---|---|---|---|---|---|
-| mxbai dense only | 335.1 M | 181 MB | 6.6 min / 312 min | 106.4 ms | 1.89 s |
-| mxbai+BM25 (rank_bm25) RRF | 335.1 M | 181 MB + 44 MB BM25 | 6.6 min / 312 min | 194.0 ms | 2.11 s |
-| MedCPT dense only | 219.0 M | 135 MB | 2.1 min / 98 min | 77.1 ms | 1.90 s |
-| MedCPT+BM25 (rank_bm25) RRF | 219.0 M | 135 MB + 44 MB BM25 | 2.1 min / 98 min | 165.9 ms | 2.08 s |
-| MiniLM dense only | 22.7 M | 68 MB | 0.3 min / 8 min | 47.2 ms | 1.88 s |
-| MiniLM+BM25 (rank_bm25) RRF | 22.7 M | 68 MB + 44 MB BM25 | 0.3 min / 8 min | 135.9 ms | 2.02 s |
-| MiniLM+BM25 (bm25s) RRF | 22.7 M | 68 MB + 31 MB bm25s index | 0.3 min / 8 min | 62.6 ms | 1.99 s |
+Done on the CPU for this branch (the GPU was in use by another job):
 
-### Cost (Setting B, `test_final`)
+* `scripts/reproduce_tables.py --check`: Tables 5.1, 5.2, 5.3, the metric counts and all statistics are identical,
+  line by line, to the thesis run's report and stats file (and a perturbed answer file is detected).
+* `make_splits.py` rebuilds `factoid.json`, `dev_200.json` and `test_1400.json` byte for byte; `build_open_corpus.py`
+  rebuilds `corpus.jsonl` byte for byte and the dev and test labels identically.
+* The KG store rebuilds the run's pool KG (`open_kg.json`, 32,851 passages) exactly.
+* Seeds: BM25 only reproduces the stored top-10 on all 1,400 test questions; MiniLM + BM25 (bm25s) RRF with
+  CPU-encoded queries reproduces the stored top-10 on 200/200 sampled questions (RRF scores identical on 198; on 2 a
+  dense rank deep in the list differs by one through float rounding between CPU and GPU query encoding).
+* The KG2RAG contexts (after expansion, graph filter, ordering and overflow fallback; node ids, scores and texts; CPU
+  reranker) of the thesis code and this branch are identical for all 7 configurations on test questions
+  56bc751eac7ad10019000013 and 6028183e1cb411341a0000f1 (14 contexts), the second being the one question where the
+  overflow fallback triggered (same 2 chunks dropped, 11,974 → 2,975 tokens, as in the thesis run).
+* Unit tests: `python -m pytest code/tests -q`.
 
-Same definitions as above. Setting B end-to-end time embeds the question's pool on the GPU.
+**Pending before the defence (need the GPU):**
 
-| Run | Params | Index size | Corpus encoding GPU / CPU | Query latency (CPU) | End-to-end / question |
-|---|---|---|---|---|---|
-| mxbai dense only | 335.1 M | 181 MB | 6.6 min / 312 min | 120.4 ms | 1.95 s |
-| MiniLM dense only | 22.7 M | 68 MB | 0.3 min / 8 min | 16.6 ms | 1.70 s |
-| MiniLM+BM25 (rank_bm25) RRF | 22.7 M | 68 MB + 44 MB BM25 | 0.3 min / 8 min | 118.0 ms | 1.77 s |
-| MiniLM+BM25 (bm25s) RRF | 22.7 M | 68 MB + 31 MB bm25s index | 0.3 min / 8 min | 27.1 ms | 1.79 s |
-
-## Experiment history
-
-This repository contains only the final method. The full experiment history is kept in the author's repository.
-That includes Setting A (random distractors), DAT-select, KG-guided seeding, fuse-then-rerank,
-SPLADE / query expansion, fusion sweeps, BM25 variants, k-sensitivity, cross-encoder reranking, the Qwen reader and
-other expansion modes.
+* Seeds of all 7 configurations on all 1,400 test questions with GPU query encoders = the stored `seeds.json`.
+* `scripts/demo.py` on one dev question with vLLM.
+* Answers of this branch's pipeline = the stored answers for a sample of test questions (vLLM).
+* `code/preprocess/encode_corpus.py` reproduces the cached corpus embeddings; `run_test.py --stage cost`.
+* KG-64 extraction (`extract_kg64.py`) on a few passages reproduces their stored records.
+* `scripts/run_test.sh` end to end has not been run on this branch.
+* `figures/plot_figure_5_1.py` (Figure 5.1 from `scores.json`) is not yet included.
 
 ## Acknowledgements
 
-The modules in `code/util/` and the overall pipeline come from the official KG²RAG implementation. Please cite:
+The pipeline and the modules in `code/util/` come from the official KG²RAG implementation
+([nju-websoft/KG2RAG](https://github.com/nju-websoft/KG2RAG), commit `7d626c7`); `framework.jpg` is the framework figure
+from that repository. Changes made here to upstream files:
+
+* `code/util/kg_post_processor.py`: a `bioasq` dataset mode (node ids `doc_key##chunk_key`, handled like HotpotQA's), and
+  the `entity+siblings` KG expansion: KG²RAG's own expansion (unchanged; on BioASQ only its sibling step fires) plus pool
+  chunks that share a normalised triplet entity with a seed (`entity_expand`, `merge_expansions`). The graph filter's
+  algorithm is unchanged (it only gets the `bioasq` mode).
+* `code/util/kg_response_synthesizer.py`: a context that does not fit one reader prompt raises an error instead of
+  being split (it is handled by the overflow fallback in `code/pipeline.py`).
+* `code/util/prompt_helper.py`: unchanged.
+
+Please cite the KG²RAG paper:
 
 ```bibtex
 @inproceedings{KG2RAG,
@@ -228,4 +232,4 @@ The modules in `code/util/` and the overall pipeline come from the official KG²
 }
 ```
 
-Licensed under the same terms as the original repository (see [LICENSE](LICENSE)).
+Licensed, like the original repository, under the GNU General Public License v3.0 (see [LICENSE](LICENSE)).

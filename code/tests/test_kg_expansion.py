@@ -1,6 +1,7 @@
-"""Unit tests for KGRetrievePostProcessor expansion modes.
+"""Unit tests for the entity+siblings KG expansion and its two building blocks: KG2RAG's original expansion
+(_title_expand, which on BioASQ adds only sibling chunks) and the entity-linked expansion (entity_expand).
 
-Run from code/:  python -m pytest tests/test_entity_expansion.py -q
+Run from code/:  python -m pytest tests -q
 """
 
 import os
@@ -10,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from llama_index.core.schema import NodeWithScore, TextNode
 
-from util.kg_post_processor import KGRetrievePostProcessor, build_entity_index
+from util.kg_post_processor import KGRetrievePostProcessor, build_entity_index, entity_expand
 
 
 def make_pool(triplets_by_chunk):
@@ -29,11 +30,11 @@ def seed(doc, chunk, score):
 
 
 def expand(mode, pool, seeds):
+    """mode: "title" (KG2RAG's original step), "entity" (entity links) or "entity+siblings" (the pipeline)."""
     ents, doc2kg, chunks_index = pool
-    pp = KGRetrievePostProcessor(
-        dataset="bioasq", ents=ents, doc2kg=doc2kg, chunks_index=chunks_index, expansion=mode
-    )
-    out = pp._postprocess_nodes(list(seeds))
+    pp = KGRetrievePostProcessor(dataset="bioasq", ents=ents, doc2kg=doc2kg, chunks_index=chunks_index)
+    run = {"title": pp._title_expand, "entity": lambda ns: entity_expand(pp, ns), "entity+siblings": pp._postprocess_nodes}
+    out = run[mode](list(seeds))
     added = out[len(seeds):]
     return {n.node.id_: round(n.score, 9) for n in added}
 
@@ -63,10 +64,10 @@ def test_entity_mode_matches_title_mode_when_entities_are_doc_keys():
     assert entity == title  # same chunks and same scores
 
 
-def test_default_is_title_mode():
+def test_default_is_entity_plus_siblings():
     ents, doc2kg, chunks_index = title_style_pool()
     pp = KGRetrievePostProcessor(dataset="bioasq", ents=ents, doc2kg=doc2kg, chunks_index=chunks_index)
-    assert pp.expansion == "title"
+    assert pp.expansion == "entity+siblings"
 
 
 def test_title_mode_adds_nothing_from_triplets_when_entities_are_not_doc_keys():

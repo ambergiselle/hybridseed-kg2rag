@@ -1,3 +1,4 @@
+# Modified from KG2RAG (https://github.com/nju-websoft/KG2RAG, commit 7d626c7, GPL-3.0): an oversize prompt repack raises instead of splitting the context (see README, Acknowledgements).
 import sys
 sys.path.append('./')
 sys.path.append('../')

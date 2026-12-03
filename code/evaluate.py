@@ -1,20 +1,10 @@
-"""Evaluate KG2RAG predictions on BioASQ factoid questions.
+"""Answer scoring for BioASQ factoid questions.
 
-Answer quality   Strict Accuracy (SAcc), Lenient Accuracy (LAcc), MRR over the
-                 top-5 predicted entities; ROUGE-2 F1 of the justification
-                 against the BioASQ ideal answer.
-Retrieval        Hit Rate@k and MRR of the seed documents, where a document is
-                 gold if one of its snippets contains an exact answer string.
-
-Usage:
-    python evaluate.py PRED_JSON GOLD_JSON [--top_k 10] [--compliant_only]
-
---compliant_only scores answer-quality metrics only on responses that follow
-the numbered-list format; retrieval metrics always use every question.
+The reader answers with a numbered list of up to 5 entities and a justification. Strict accuracy (SAcc): the top-1
+entity contains a gold synonym; lenient accuracy (LAcc): any of the top 5 does (after lower-casing and removing
+punctuation). ROUGE-2 F1: the justification against the first BioASQ ideal answer (stemmed).
 """
 
-import argparse
-import json
 import re
 
 from rouge_score import rouge_scorer
@@ -29,11 +19,6 @@ def split_justification(pred_text):
         list_part, justification = pred_text.split('Justification:', 1)
         return list_part, justification
     return pred_text, ''
-
-
-def is_format_compliant(pred_text):
-    list_part, _ = split_justification(pred_text)
-    return bool(re.match(r'\d+\.', list_part.strip()))
 
 
 def parse_response(pred_text):
@@ -75,79 +60,6 @@ def ideal_answer_text(ideal):
     return ideal or ''
 
 
-def answer_bearing_docs(question):
-    """Doc keys whose snippet text contains an exact-answer string."""
-    answers = [a.lower() for g in question['exact_answer'] for a in (g if isinstance(g, list) else [g])]
-    return {
-        s['document'].replace('/', '_').replace(':', '_')
-        for s in question['snippets']
-        if any(a in s['text'].lower() for a in answers)
-    }
-
-
-def hit_rate_at_k(ranked_docs, gold_docs, k):
-    return int(any(d in gold_docs for d in ranked_docs[:k]))
-
-
-def retrieval_mrr(ranked_docs, gold_docs):
-    return next((1.0 / r for r, d in enumerate(ranked_docs, start=1) if d in gold_docs), 0.0)
-
-
-# ----------------------------- driver -------------------------------------- #
-
-def evaluate(pred_path, gold_path, top_k=10, compliant_only=False):
-    with open(pred_path) as f:
-        pred = json.load(f)
-    with open(gold_path) as f:
-        gold = {str(q['id']): q for q in json.load(f)}
-    answers = pred['answer']
-    seed_docs = pred.get('seed_docs', {})
-
-    n = n_excluded = 0
-    sacc_sum = lacc_sum = mrr_sum = 0.0
-    rouge_sum, n_rouge = 0.0, 0
-    hit_sum, rmrr_sum, n_retr = 0, 0.0, 0
-
-    for qid, text in answers.items():
-        qid = str(qid)
-        if qid not in gold:
-            continue
-        q = gold[qid]
-
-        if compliant_only and not is_format_compliant(text):
-            n_excluded += 1
-        else:
-            entities, justification = parse_response(text)
-            s, l, m = factoid_scores(entities, q['exact_answer'])
-            sacc_sum, lacc_sum, mrr_sum, n = sacc_sum + s, lacc_sum + l, mrr_sum + m, n + 1
-            ideal = ideal_answer_text(q.get('ideal_answer'))
-            if justification and ideal:
-                rouge_sum += SCORER.score(ideal, justification)['rouge2'].fmeasure
-                n_rouge += 1
-
-        if qid in seed_docs:
-            gold_docs = answer_bearing_docs(q)
-            if gold_docs:
-                hit_sum += hit_rate_at_k(seed_docs[qid], gold_docs, top_k)
-                rmrr_sum += retrieval_mrr(seed_docs[qid], gold_docs)
-                n_retr += 1
-
-    fmt = lambda total, count: f'{total / count:.3f}' if count else 'N/A'
-    print(f'Answer quality   ({n} questions' + (f', {n_excluded} non-compliant excluded)' if compliant_only else ')'))
-    print(f'  SAcc        {fmt(sacc_sum, n)}')
-    print(f'  LAcc        {fmt(lacc_sum, n)}')
-    print(f'  MRR         {fmt(mrr_sum, n)}')
-    print(f'  ROUGE-2 F1  {fmt(rouge_sum, n_rouge)}  ({n_rouge} with justification)')
-    print(f'Seed retrieval   ({n_retr} questions)')
-    print(f'  Hit@{top_k:<7} {fmt(hit_sum, n_retr)}')
-    print(f'  MRR         {fmt(rmrr_sum, n_retr)}')
-
-
-if __name__ == '__main__':
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('pred_path')
-    p.add_argument('gold_path')
-    p.add_argument('--top_k', type=int, default=10)
-    p.add_argument('--compliant_only', action='store_true')
-    a = p.parse_args()
-    evaluate(a.pred_path, a.gold_path, a.top_k, a.compliant_only)
+def rouge2(ideal, justification):
+    """ROUGE-2 F1 of a justification against an ideal answer, or None if either is empty."""
+    return SCORER.score(ideal, justification)["rouge2"].fmeasure if (justification and ideal) else None
