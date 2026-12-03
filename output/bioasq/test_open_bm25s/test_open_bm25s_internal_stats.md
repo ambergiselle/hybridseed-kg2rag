@@ -42,3 +42,18 @@ Old (test_open7) vs new (this run) for the 4 configurations in both (same top-10
 | MiniLM dense only | 0.484 → 0.481 | 1036/1400 | 4 / 8, p = 0.3877 |
 | MiniLM + BM25 (bm25s) RRF | 0.499 → 0.496 | 972/1400 | 3 / 8, p = 0.2266 |
 
+
+## Post-hoc exploratory comparisons (added 2026-12-03, after final results)
+
+Requested on 2026-12-03, after the final results; **not pre-declared**, exploratory only; **no multiple-comparison correction** is applied (to these or to the comparisons above). Computed from the stored answers and `scores.json` only (no retrieval or generation rerun), script `code/tools/test_open_bm25s_posthoc.py` at commit `d304dd0`, with the same scoring (strict SAcc re-scored from the stored answers = `scores.json`, all 7 runs) and the same tests as the primary 7 vs 2 (which this script reproduces exactly): strict SAcc over 1400 questions; McNemar exact, two-sided; TOST margin ±3 points, two one-sided paired t-tests on the per-question differences, α = 0.05. Δ = 7 minus the reference configuration.
+
+| Comparison | Δ strict SAcc (points) | reference correct only / 7 correct only | McNemar p |
+|---|---|---|---|
+| 7. MiniLM + BM25 (bm25s) RRF vs 3. mxbai + BM25 (bm25s) RRF | -0.6 | 45 / 37 | 0.4397 |
+| 7. MiniLM + BM25 (bm25s) RRF vs 5. MedCPT + BM25 (bm25s) RRF | +0.0 | 52 / 52 | 1.0000 |
+
+TOST equivalence, margin ±3 points strict SAcc:
+
+- **7 vs 3** (mxbai + BM25 (bm25s) RRF): mean difference -0.57 points, SE 0.65; 90% CI [-1.64, +0.49] points; p (H0: Δ ≤ −3) = 0.0001; p (H0: Δ ≥ +3) = 0.0000; TOST p = 0.0001 → equivalent within ±3 points
+- **7 vs 5** (MedCPT + BM25 (bm25s) RRF): mean difference +0.00 points, SE 0.73; 90% CI [-1.20, +1.20] points; p (H0: Δ ≤ −3) = 0.0000; p (H0: Δ ≥ +3) = 0.0000; TOST p = 0.0000 → equivalent within ±3 points
+
