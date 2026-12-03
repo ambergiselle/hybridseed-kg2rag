@@ -1,15 +1,25 @@
-# Core pipeline (versions pinned as in the original KG2RAG release)
+# Tested with Python 3.10, torch 2.5.1 (CUDA 12.1) and vllm 0.6.6 (installed separately, see README).
+
+# Core pipeline (KG2RAG)
 FlagEmbedding==1.3.4
-llama_index==0.12.20
-llama-index-llms-openai-like
-llama-index-embeddings-huggingface
+llama-index==0.12.20
+llama-index-core==0.14.22
+llama-index-llms-openai-like==0.7.2
+llama-index-embeddings-huggingface==0.7.0
+transformers==4.45.2
+networkx==3.4.2
+ujson==1.35
+tqdm==4.68.3
 
-# Seed retrieval
-rank_bm25
+# Seed retrieval (BM25 = bm25s only)
+bm25s==0.3.16
+numpy==1.26.4
 
-# Data and evaluation
-datasets
-rouge_score
-networkx
-tqdm
-ujson
+# Data, evaluation, statistics and figures
+datasets==5.0.0
+rouge_score==0.1.2
+scipy==1.15.3
+matplotlib==3.10.9
+
+# Tests
+pytest
