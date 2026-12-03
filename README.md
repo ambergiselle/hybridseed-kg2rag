@@ -173,6 +173,7 @@ code/
   tests/                 unit tests (python -m pytest code/tests -q)
 scripts/
   demo.py                one question through the proposed method
+  fig5_1_hit10_vs_sacc.py  Figure 5.1, Hit@10 vs strict SAcc scatter with Spearman ρ, from the run's scores.json (CPU): python scripts/fig5_1_hit10_vs_sacc.py [--scores …/test_open_bm25s/scores.json] [--out_dir figures]
   reproduce_tables.py    Chapter 5 tables from the stored outputs (CPU)
   run_test.sh            detached driver of the whole test
 data/bioasq/             dev/test question-ID lists (question files and KGs are not tracked)
