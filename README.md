@@ -12,7 +12,7 @@ with BM25. The KG steps, reranker and reader are the same for every configuratio
 ## Overview of the pipeline
 
 ![KG2RAG framework](framework.jpg)
-*KG²RAG framework (figure from the original paper). This work changes the semantic (seed) retrieval stage.*
+*KG²RAG framework (figure from the original KG²RAG repository). This work changes the semantic (seed) retrieval stage.*
 
 Per question (`code/retrievers.py`, `code/pipeline.py`):
 
@@ -63,13 +63,12 @@ tables are in the report; the statistics are in `test_open_bm25s_internal_stats.
 | What | Branch / commit |
 |---|---|
 | Open-retrieval test run (Chapter 5): seeds, KG-64 extraction, 7 answer runs, timing, latency, scoring | `test/open-bm25s` **`69f271b`** (code `3b731a4` `code/tools/test_open_bm25s.py`, chain script `69f271b`) |
-| Pipeline used by that run (KG steps, reader, context-window fix, overflow fallback) | `test/final` `26848f3` |
+| Pipeline used by that run (KG steps, reader, context-window fix, overflow fallback; unchanged from `26848f3` to `3b731a4`) | `test/final` `26848f3` |
 | KG-64 extractor | `ce5ca3b` |
 | Report and statistics | `40f223c`; post-hoc comparisons 7 vs 3 and 7 vs 5 `d304dd0` / `96ca99a` |
 | **Appendix, Setting B (hard distractors)** — produced with **rank_bm25** (BM25Okapi) | `test/final` `dc2cf95` (pipeline `26848f3`) |
 
-The appendix Setting B results (and the earlier open runs `test_open` / `test_open7`) used `rank_bm25` as the BM25
-implementation. This branch keeps only the final pipeline, with `bm25s` as the only BM25; to inspect or rerun Setting B,
+The appendix Setting B results used `rank_bm25` (BM25Okapi) as the BM25 implementation. This branch keeps only the final pipeline, with `bm25s` as the only BM25; to inspect or rerun Setting B,
 check out `26848f3` / `dc2cf95`.
 
 This branch (`final`) is the same method with the code of the experiments that did not make it into the thesis
@@ -121,7 +120,9 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000 --max-model-len 8192 \
 
 The Chapter 5 tables are regenerated from the stored outputs of the thesis run (`output/bioasq/test_open_bm25s/`:
 answers `*_h0.json`, `seeds.json`, `latency.json`, `timing.json`; plus `test_1400.json`, the test labels, the corpus and
-`cost.json`; these outputs are not in the public repository):
+`cost.json`). Only the report, the stats file, `latency.json` and `timing.json` are tracked; the answer files, seeds,
+labels and corpus are not in the repository (BioASQ data is not redistributed), so the check needs a local copy of
+the thesis run:
 
 ```bash
 python scripts/reproduce_tables.py --check
@@ -150,7 +151,7 @@ setsid nohup bash scripts/run_test.sh test_open_rerun >> output/logs/run_test.lo
 
 `scripts/run_test.sh` runs every stage of `code/run_test.py` (seeds → KG-64 → 7 answer runs → timing → cost → latency →
 score), starts and stops vLLM, sets `PYTHONHASHSEED=0`, and writes to `output/bioasq/test_open_rerun/` (never over an
-existing run). It needs the whole GPU for about 7 hours.
+existing run). It needs the whole GPU; in the thesis run the 7 answer runs alone took 6.2 hours.
 
 ## Repository structure
 
@@ -181,7 +182,7 @@ output/bioasq/test_open_bm25s/  report, statistics, latency and timing of the th
 
 ## Verification
 
-Done on the CPU for this branch (the GPU was in use):
+Done on the CPU for this branch (the GPU was in use by another job):
 
 * `scripts/reproduce_tables.py --check`: Tables 5.1, 5.2, 5.3, the metric counts and all statistics are identical,
   line by line, to the committed report and stats file (and a perturbed answer file is detected).
@@ -209,7 +210,19 @@ Done on the CPU for this branch (the GPU was in use):
 
 ## Acknowledgements
 
-The modules in `code/util/` and the overall pipeline come from the official KG²RAG implementation. Please cite:
+The pipeline and the modules in `code/util/` come from the official KG²RAG implementation
+([nju-websoft/KG2RAG](https://github.com/nju-websoft/KG2RAG), commit `7d626c7`); `framework.jpg` is the framework figure
+from that repository. Changes made here to upstream files:
+
+* `code/util/kg_post_processor.py`: a `bioasq` dataset mode (node ids `doc_key##chunk_key`, handled like HotpotQA's), and
+  the `entity+siblings` KG expansion: KG²RAG's own expansion (unchanged; on BioASQ only its sibling step fires) plus pool
+  chunks that share a normalised triplet entity with a seed (`entity_expand`, `merge_expansions`). The graph filter's
+  algorithm is unchanged (it only gets the `bioasq` mode).
+* `code/util/kg_response_synthesizer.py`: a context that does not fit one reader prompt raises an error instead of
+  being split (it is handled by the overflow fallback in `code/pipeline.py`).
+* `code/util/prompt_helper.py`: unchanged.
+
+Please cite the KG²RAG paper:
 
 ```bibtex
 @inproceedings{KG2RAG,
@@ -220,4 +233,4 @@ The modules in `code/util/` and the overall pipeline come from the official KG²
 }
 ```
 
-Licensed under the same terms as the original repository (see [LICENSE](LICENSE)).
+Licensed, like the original repository, under the GNU General Public License v3.0 (see [LICENSE](LICENSE)).

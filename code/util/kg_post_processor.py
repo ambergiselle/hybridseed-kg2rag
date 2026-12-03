@@ -1,3 +1,4 @@
+# Modified from KG2RAG (https://github.com/nju-websoft/KG2RAG, commit 7d626c7, GPL-3.0): adds a 'bioasq' dataset mode and the entity+siblings KG expansion (see README, Acknowledgements).
 import random
 import re
 import time
