@@ -120,9 +120,8 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000 --max-model-len 8192 \
 
 The Chapter 5 tables are regenerated from the stored outputs of the thesis run (`output/bioasq/test_open_bm25s/`:
 answers `*_h0.json`, `seeds.json`, `latency.json`, `timing.json`; plus `test_1400.json`, the test labels, the corpus and
-`cost.json`). Only the report, the stats file, `latency.json` and `timing.json` are tracked; the answer files, seeds,
-labels and corpus are not in the repository (BioASQ data is not redistributed), so the check needs a local copy of
-the thesis run:
+`cost.json`). These run outputs, the labels and the corpus are not in the public repository (BioASQ data is not
+redistributed), so the check needs a local copy of the thesis run; the numbers it checks are those in the table above:
 
 ```bash
 python scripts/reproduce_tables.py --check
@@ -177,7 +176,7 @@ scripts/
   reproduce_tables.py    Chapter 5 tables from the stored outputs (CPU)
   run_test.sh            detached driver of the whole test
 data/bioasq/             dev/test question-ID lists (question files and KGs are not tracked)
-output/bioasq/test_open_bm25s/  report, statistics, latency and timing of the thesis run
+output/bioasq/test_open_bm25s/  report, statistics, latency and timing of the thesis run (thesis repository only)
 ```
 
 ## Verification
