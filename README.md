@@ -127,7 +127,7 @@ redistributed), so the check needs a local copy of the thesis run; the numbers i
 python scripts/reproduce_tables.py --check
 ```
 
-This prints Tables 5.1, 5.2, 5.3 and the statistics and checks every line against the committed report and stats file
+This prints Tables 5.1, 5.2, 5.3 and the statistics and checks every line against the thesis run's report and stats file
 (`output/bioasq/test_open_bm25s/`); it takes a few seconds.
 
 ## Demo (one question)
@@ -184,7 +184,7 @@ output/bioasq/test_open_bm25s/  report, statistics, latency and timing of the th
 Done on the CPU for this branch (the GPU was in use by another job):
 
 * `scripts/reproduce_tables.py --check`: Tables 5.1, 5.2, 5.3, the metric counts and all statistics are identical,
-  line by line, to the committed report and stats file (and a perturbed answer file is detected).
+  line by line, to the thesis run's report and stats file (and a perturbed answer file is detected).
 * `make_splits.py` rebuilds `factoid.json`, `dev_200.json` and `test_1400.json` byte for byte; `build_open_corpus.py`
   rebuilds `corpus.jsonl` byte for byte and the dev and test labels identically.
 * The KG store rebuilds the run's pool KG (`open_kg.json`, 32,851 passages) exactly.
