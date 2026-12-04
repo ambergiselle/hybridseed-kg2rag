@@ -20,10 +20,8 @@ CLAUDE.md
 # Local models (download separately, see README)
 model/
 
-# BioASQ question files (BioASQ terms: download them yourself; rebuilt by code/preprocess/make_splits.py)
-data/bioasq/factoid.json
-data/bioasq/dev_200.json
-data/bioasq/test_1400.json
+# BioASQ question files (rebuilt by code/preprocess/make_splits.py)
+
 data/bioasq/training13b*.json
 
 # KGs, outputs and logs are produced locally (output/bioasq/test_open_bm25s/ keeps the committed report files)
