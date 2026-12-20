@@ -37,7 +37,7 @@ Per question (`code/retrievers.py`, `code/pipeline.py`):
 contains a gold synonym) over all 1,400 test questions; ROUGE-2 F1 of the justification against the BioASQ ideal
 answer, over the 837 questions where every configuration has a justification; seed Hit@5, Hit@10 and MRR@10 over the
 1,102 questions with at least one answer-bearing corpus passage. Statistics on strict SAcc (`code/stats.py`): McNemar
-(exact, two-sided) and TOST equivalence (±3 points).
+(exact, two-sided) and TOST equivalence (margin ±0.02 = 2 points, as in the thesis; ±0.03 kept as a reference).
 
 ## Results (test set, 1,400 questions; thesis Chapter 5)
 
@@ -54,8 +54,9 @@ exactly by `scripts/chapter5_tables.py`.
 | 6. MiniLM dense only | 0.481 | 0.568 | 0.229 | 0.766 | 0.843 | 0.613 | 22.7 M | 70.9 ms | 1.94 s |
 | **7. MiniLM + BM25 (bm25s) RRF (proposed)** | **0.496** | **0.589** | 0.237 | 0.825 | 0.904 | 0.658 | 22.7 M | 83.2 ms | 2.03 s |
 
-Pre-declared comparisons (strict SAcc): **7 vs 2** (primary) is equivalent within ±3 points (TOST p = 0.0001;
+Pre-declared comparisons (strict SAcc): **7 vs 2** (primary) is equivalent within ±0.02 (TOST p = 0.013;
 difference +0.43 points, 90% CI −0.74 to +1.59; McNemar 52 / 46, p = 0.61), with about 15× fewer encoder parameters;
+7 vs 4 (MedCPT) is also equivalent within ±0.02 (TOST p = 0.016). With the reference margin ±0.03 both TOST p < 0.001;
 **7 vs 6** (secondary): +1.4 points, McNemar 56 / 36, p = 0.047. Cost columns (index size, corpus encoding time) and
 the statistics (Table 5.5) are produced by `scripts/chapter5_tables.py`.
 
@@ -126,8 +127,9 @@ python scripts/fig5_2_cost_vs_sacc.py                # Figure 5.2: CPU corpus en
 ```
 
 `chapter5_tables.py` prints Tables 5.1–5.5 (with the Figure 5.1 data and the McNemar / TOST statistics of Table 5.5)
-and, with `--check`, compares every line with the stored copy `output/bioasq/test_open_bm25s/chapter5_tables.md`
-(exit 1 on any difference); `--out FILE` also writes them to a new file. The figure scripts read `scores.json`,
+and, with `--check`, compares every line with the stored reference in `output/bioasq/test_open_bm25s/` (exit 1 on any
+difference): `chapter5_tables_m002.md` for the thesis TOST margin ±0.02 (default `--margin 0.02`), and
+`chapter5_tables.md` for the reference margin (`--margin 0.03 --check`). `--out FILE` also writes them to a new file. The figure scripts read `scores.json`,
 `latency.json` and `cost.json` and write PNG and PDF to `figures/` (or `--out_dir`). Each takes a few seconds.
 
 ## Demo (one question)

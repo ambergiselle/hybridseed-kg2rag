@@ -270,7 +270,7 @@ def strict_scores(sc):
     return s
 
 
-def stats_lines(sc, margin=0.03):
+def stats_lines(sc, margin=0.02):  # thesis Table 5.5: TOST margin +-0.02 (0.03 = reference)
     s = strict_scores(sc)
 
     def row(ref, with_tost):

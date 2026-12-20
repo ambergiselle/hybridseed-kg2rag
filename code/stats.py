@@ -17,7 +17,7 @@ def mcnemar(arm, ref):
     return ao, ro, (binomtest(min(ao, ro), ao + ro, 0.5).pvalue if ao + ro else 1.0)
 
 
-def tost(arm, ref, margin=0.03):
+def tost(arm, ref, margin=0.02):
     """Returns (mean difference, SE, (90% CI), p for H0: diff <= -margin, p for H0: diff >= +margin); TOST p = max."""
     from scipy.stats import t as tdist
 
