@@ -11,7 +11,7 @@ Run from code/ with PYTHONHASHSEED=0 (scripts/run_test.sh runs every stage, star
 
 Outputs go to --out (default output/bioasq/<--name>); no file is ever overwritten, and every output records the commit
 (the working tree must be committed). The thesis results are output/bioasq/test_open_bm25s/, produced by the same
-stages at commit 69f271b (tools/test_open_bm25s.py there); scripts/reproduce_tables.py re-scores them.
+stages; scripts/chapter5_tables.py re-scores them.
 
 Inputs: data/bioasq/test_1400.json (+ dev_200.json), the open corpus, labels and corpus embeddings
 (preprocess/build_open_corpus.py, preprocess/encode_corpus.py), model/bge-reranker-large, and the KG-64 folders

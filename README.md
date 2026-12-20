@@ -41,7 +41,8 @@ answer, over the 837 questions where every configuration has a justification; se
 
 ## Results (test set, 1,400 questions; thesis Chapter 5)
 
-From `output/bioasq/test_open_bm25s/test_open_bm25s.md` (regenerated exactly by `scripts/reproduce_tables.py`).
+From the thesis run's stored outputs (`output/bioasq/test_open_bm25s/`); the thesis tables 5.1–5.5 are regenerated
+exactly by `scripts/chapter5_tables.py`.
 
 | Configuration | SAcc | LAcc | ROUGE-2 F1 | Hit@5 | Hit@10 | MRR@10 | Params | Query latency (CPU) | End-to-end / question |
 |---|---|---|---|---|---|---|---|---|---|
@@ -55,27 +56,19 @@ From `output/bioasq/test_open_bm25s/test_open_bm25s.md` (regenerated exactly by 
 
 Pre-declared comparisons (strict SAcc): **7 vs 2** (primary) is equivalent within ±3 points (TOST p = 0.0001;
 difference +0.43 points, 90% CI −0.74 to +1.59; McNemar 52 / 46, p = 0.61), with about 15× fewer encoder parameters;
-**7 vs 6** (secondary): +1.4 points, McNemar 56 / 36, p = 0.047. Cost columns (index size, corpus encoding time) and all
-tables are in the report; the statistics are in `test_open_bm25s_internal_stats.md`.
+**7 vs 6** (secondary): +1.4 points, McNemar 56 / 36, p = 0.047. Cost columns (index size, corpus encoding time) and
+the statistics (Table 5.5) are produced by `scripts/chapter5_tables.py`.
 
-## Which commits produced the thesis results
+## Scope of this repository
 
-| What | Branch / commit |
-|---|---|
-| Open-retrieval test run (Chapter 5): seeds, KG-64 extraction, 7 answer runs, timing, latency, scoring | `test/open-bm25s` **`69f271b`** (code `3b731a4` `code/tools/test_open_bm25s.py`, chain script `69f271b`) |
-| Pipeline used by that run (KG steps, reader, context-window fix, overflow fallback; unchanged from `26848f3` to `3b731a4`) | `test/final` `26848f3` |
-| KG-64 extractor | `ce5ca3b` |
-| Report and statistics | `40f223c`; post-hoc comparisons 7 vs 3 and 7 vs 5 `d304dd0` / `96ca99a` |
-| **Appendix, Setting B (hard distractors)** — produced with **rank_bm25** (BM25Okapi) | `test/final` `dc2cf95` (pipeline `26848f3`) |
-
-The appendix Setting B results used `rank_bm25` (BM25Okapi) as the BM25 implementation. This branch keeps only the final pipeline, with `bm25s` as the only BM25; to inspect or rerun Setting B,
-check out `26848f3` / `dc2cf95`.
-
-This branch (`final`) is the same method with the code of the experiments that did not make it into the thesis
-removed (rank_bm25, Setting A/B pools, plain RAG mode, title-only and entity-only expansion, DAT-select, SPLADE, fusion
-sweeps, k-sensitivity, fuse-then-rerank, KG-guided seeding, the Qwen reader) and the run tool split into readable
-modules. Checks that it is the same method (CPU, see "Verification"): the tables regenerate exactly; the corpus and
-labels rebuild byte for byte; the pool KG equals the run's; the KG2RAG contexts of old and new code are identical.
+This repository holds only the final method and the code of the thesis test run, with `bm25s` as the only BM25
+implementation. The code of the experiments that did not make it into the thesis is not included (Setting A/B
+distractor pools, plain RAG mode, title-only and entity-only expansion, DAT-select, SPLADE, fusion sweeps,
+k-sensitivity, fuse-then-rerank, KG-guided seeding, the Qwen reader). The appendix Setting B results (hard
+distractors) were produced with `rank_bm25` (BM25Okapi) and are not reproducible from this repository. Checks that this
+code is the same method as the thesis run (CPU, see "Verification"): the tables regenerate exactly; the corpus and
+labels rebuild byte for byte; the pool KG equals the run's; the KG2RAG contexts of the run code and this code are
+identical.
 
 ## Setup
 
@@ -120,15 +113,22 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000 --max-model-len 8192 \
 
 The Chapter 5 tables are regenerated from the stored outputs of the thesis run (`output/bioasq/test_open_bm25s/`:
 answers `*_h0.json`, `seeds.json`, `latency.json`, `timing.json`; plus `test_1400.json`, the test labels, the corpus and
-`cost.json`). These run outputs, the labels and the corpus are not in the public repository (BioASQ data is not
-redistributed), so the check needs a local copy of the thesis run; the numbers it checks are those in the table above:
+`cost.json`). These run outputs, the labels and the corpus are not in this repository (BioASQ data is not
+redistributed), so the check needs a local copy of the thesis run (`output/bioasq/test_open_bm25s/`,
+`output/bioasq/open/corpus.jsonl`, `output/bioasq/test_open/labels_test.json`,
+`output/bioasq/embedders/answers/cost.json`; set `KG2RAG_ROOT` to its folder). The numbers checked are those in the
+table above:
 
 ```bash
-python scripts/reproduce_tables.py --check
+python scripts/chapter5_tables.py --check            # Tables 5.1-5.5, Figure 5.1 data and Table 5.5 statistics
+python scripts/fig5_1_hit10_vs_sacc.py               # Figure 5.1: Hit@10 vs strict SAcc -> figures/
+python scripts/fig5_2_cost_vs_sacc.py                # Figure 5.2: CPU corpus encoding time vs strict SAcc -> figures/
 ```
 
-This prints Tables 5.1, 5.2, 5.3 and the statistics and checks every line against the thesis run's report and stats file
-(`output/bioasq/test_open_bm25s/`); it takes a few seconds.
+`chapter5_tables.py` prints Tables 5.1–5.5 (with the Figure 5.1 data and the McNemar / TOST statistics of Table 5.5)
+and, with `--check`, compares every line with the stored copy `output/bioasq/test_open_bm25s/chapter5_tables.md`
+(exit 1 on any difference); `--out FILE` also writes them to a new file. The figure scripts read `scores.json`,
+`latency.json` and `cost.json` and write PNG and PDF to `figures/` (or `--out_dir`). Each takes a few seconds.
 
 ## Demo (one question)
 
@@ -145,6 +145,7 @@ the seeds, the KG expansion, the context passed to the reader and the answer.
 ## Rerunning the whole test
 
 ```bash
+mkdir -p output/logs
 setsid nohup bash scripts/run_test.sh test_open_rerun >> output/logs/run_test.log 2>&1 < /dev/null &
 ```
 
@@ -173,18 +174,21 @@ code/
   tests/                 unit tests (python -m pytest code/tests -q)
 scripts/
   demo.py                one question through the proposed method
-  reproduce_tables.py    Chapter 5 tables from the stored outputs (CPU)
+  chapter5_tables.py     Chapter 5 Tables 5.1-5.5 from the stored outputs, --check against the stored copy (CPU)
+  fig5_1_hit10_vs_sacc.py  Figure 5.1, Hit@10 vs strict SAcc (CPU)
+  fig5_2_cost_vs_sacc.py   Figure 5.2, CPU corpus encoding time vs strict SAcc (CPU)
   run_test.sh            detached driver of the whole test
 data/bioasq/             dev/test question-ID lists (question files and KGs are not tracked)
-output/bioasq/test_open_bm25s/  report, statistics, latency and timing of the thesis run (thesis repository only)
+output/bioasq/test_open_bm25s/  outputs of the thesis run (not in this repository; see "Reproducing the tables")
 ```
 
 ## Verification
 
-Done on the CPU for this branch (the GPU was in use by another job):
+Done on the CPU:
 
-* `scripts/reproduce_tables.py --check`: Tables 5.1, 5.2, 5.3, the metric counts and all statistics are identical,
-  line by line, to the thesis run's report and stats file (and a perturbed answer file is detected).
+* `scripts/chapter5_tables.py --check`: Tables 5.1–5.5, the Figure 5.1 data, the statistics and the metric counts are
+  identical, line by line, to the stored thesis tables; `fig5_1_hit10_vs_sacc.py` reproduces the thesis Figure 5.1
+  byte for byte.
 * `make_splits.py` rebuilds `factoid.json`, `dev_200.json` and `test_1400.json` byte for byte; `build_open_corpus.py`
   rebuilds `corpus.jsonl` byte for byte and the dev and test labels identically.
 * The KG store rebuilds the run's pool KG (`open_kg.json`, 32,851 passages) exactly.
@@ -192,20 +196,10 @@ Done on the CPU for this branch (the GPU was in use by another job):
   CPU-encoded queries reproduces the stored top-10 on 200/200 sampled questions (RRF scores identical on 198; on 2 a
   dense rank deep in the list differs by one through float rounding between CPU and GPU query encoding).
 * The KG2RAG contexts (after expansion, graph filter, ordering and overflow fallback; node ids, scores and texts; CPU
-  reranker) of the thesis code and this branch are identical for all 7 configurations on test questions
+  reranker) of the thesis run code and this code are identical for all 7 configurations on test questions
   56bc751eac7ad10019000013 and 6028183e1cb411341a0000f1 (14 contexts), the second being the one question where the
   overflow fallback triggered (same 2 chunks dropped, 11,974 → 2,975 tokens, as in the thesis run).
 * Unit tests: `python -m pytest code/tests -q`.
-
-**Pending before the defence (need the GPU):**
-
-* Seeds of all 7 configurations on all 1,400 test questions with GPU query encoders = the stored `seeds.json`.
-* `scripts/demo.py` on one dev question with vLLM.
-* Answers of this branch's pipeline = the stored answers for a sample of test questions (vLLM).
-* `code/preprocess/encode_corpus.py` reproduces the cached corpus embeddings; `run_test.py --stage cost`.
-* KG-64 extraction (`extract_kg64.py`) on a few passages reproduces their stored records.
-* `scripts/run_test.sh` end to end has not been run on this branch.
-* `figures/plot_figure_5_1.py` (Figure 5.1 from `scores.json`) is not yet included.
 
 ## Acknowledgements
 

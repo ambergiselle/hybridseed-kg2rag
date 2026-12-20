@@ -4,7 +4,7 @@
 
 --passages: a JSON list of corpus ids (run_test.py --stage kg writes the pool passages that have no KG record yet).
 Needs a vLLM server on port 8000 (see README). One call per passage; the prompt and the triplet filter are those of
-the thesis run (extractor of commit ce5ca3b, unchanged here). Input text: the raw rag-mini-bioasq passage for rag-mini
+the thesis run (same extractor, unchanged). Input text: the raw rag-mini-bioasq passage for rag-mini
 passages, the (stripped) snippet text for gold snippets, as in the thesis run. Records are keyed as the pipeline reads
 them (corpus.node_of / corpus.lookup): rag-mini passage -> file ragmini_<pmid>.json, key ragmini_<pmid>; gold snippet ->
 file of its PubMed URL, key md5(text)[:12].

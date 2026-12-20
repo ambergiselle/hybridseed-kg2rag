@@ -1,10 +1,9 @@
-"""Encode the open corpus with the three dense encoders (GPU; about 7 min mxbai, 2 min MedCPT, under 1 min MiniLM).
+"""Encode the open corpus with mxbai, MedCPT and MiniLM (GPU).
+
+One row per passage, in corpus order, saved as float32 .npy.
+Only needs to run once; existing files are skipped.
 
     cd code && python preprocess/encode_corpus.py [--encoders mxbai medcpt minilm] [--out_dir DIR]
-
-Reads output/bioasq/open/corpus.jsonl (preprocess/build_open_corpus.py). Writes float32 matrices (one row per corpus
-passage, in corpus order) to the paths in corpus.EMB_FILES, or to <out_dir>/open_<encoder>.npy with --out_dir.
-Batch sizes are those of the thesis run (embedders.PASSAGE_BATCH). Existing files are never overwritten.
 """
 
 import argparse
@@ -21,8 +20,15 @@ from embedders import encoder  # noqa: E402
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--encoders", nargs="+", default=["mxbai", "medcpt", "minilm"], choices=["mxbai", "medcpt", "minilm"])
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "--encoders",
+        nargs="+",
+        default=["mxbai", "medcpt", "minilm"],
+        choices=["mxbai", "medcpt", "minilm"],
+    )
     p.add_argument("--out_dir", default=None)
     a = p.parse_args()
     texts = [c["text"] for c in C.load_corpus()]

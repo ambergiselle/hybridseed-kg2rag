@@ -1,21 +1,18 @@
-"""Paths, questions, the open corpus, passage labels and the KG-64 store.
+"""Shared helpers: paths, questions, open corpus, labels and KG-64 lookup.
 
-Repository root: the environment variable KG2RAG_ROOT, else this checkout. data/, model/ and output/ live there.
+Open corpus:
+- rag-mini-bioasq passages (no empty/short ones)
+- all dev/test gold snippets, deduplicated by MD5.
+Saved as corpus.jsonl (46,242 passages).
 
-Open corpus (46,242 passages) = the rag-mini-bioasq passages (Hugging Face ``rag-datasets/rag-mini-bioasq``,
-``text-corpus``) that are not empty / "nan" / under 5 words, plus every gold snippet of dev_200.json and test_1400.json,
-de-duplicated by the MD5 of the stripped text (a gold snippet equal to a rag-mini passage keeps the rag-mini entry).
-IDs: ragmini_<pmid> or gold_<md5[:12]>. File: corpus.jsonl, first line {"stats": ...}, then one passage per line.
+Labels:
+- strict (gold snippets)
+- containment (+ passages containing a snippet),
+- same_article (+ same PubMed paper).
+- "_ab" = only passages with the answer.
 
-Labels per question (cumulative: strict c containment c same-article), and an answer-bearing ("_ab") version of each =
-the relevant passages that contain an exact answer (lower-cased substring). Hit@k and MRR@10 use containment_ab:
-  strict        corpus passages that are one of the question's gold snippets (MD5 match)
-  containment   + passages that contain a gold snippet verbatim after whitespace normalisation
-  same_article  + rag-mini passages whose PubMed ID is a gold snippet's
-
-KG-64 store: one JSON file per document, {chunk_key: [[h, r, t], ...]}, in one or more folders under data/bioasq/kgs/,
-read in order (the first folder with a record for a passage wins). Node id of a passage = "doc_key##chunk_key":
-rag-mini passages use their corpus id for both; gold snippets use the PubMed URL key and the corpus id.
+KG folders are checked in order, first match wins. Gold snippets from the same paper
+share a doc_key, so they count as siblings in KG2RAG.
 """
 
 import bisect
@@ -24,7 +21,10 @@ import json
 import os
 import re
 
-ROOT = os.path.abspath(os.environ.get("KG2RAG_ROOT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+ROOT = os.path.abspath(
+    os.environ.get("KG2RAG_ROOT")
+    or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+)
 DATA = f"{ROOT}/data/bioasq"
 KGD = f"{DATA}/kgs"
 MODEL = f"{ROOT}/model"
@@ -34,19 +34,40 @@ QUESTIONS = {"dev": f"{DATA}/dev_200.json", "test": f"{DATA}/test_1400.json"}
 
 # Where the thesis run's corpus files live (written once by preprocess/build_open_corpus.py and encode_corpus.py).
 CORPUS = f"{OPEN}/corpus.jsonl"
-EMB_FILES = {"mxbai": f"{OPEN}/corpus_emb.npy", "minilm": f"{OUT}/embedders/cache/open_minilm.npy",
-             "medcpt": f"{OUT}/embedders/cache/open_medcpt.npy"}
+EMB_FILES = {
+    "mxbai": f"{OPEN}/corpus_emb.npy",
+    "minilm": f"{OUT}/embedders/cache/open_minilm.npy",
+    "medcpt": f"{OUT}/embedders/cache/open_medcpt.npy",
+}
 # labels_test.json: build_open_corpus.py writes it next to the corpus; the thesis run read the copy in test_open/.
-LABELS = {"dev": f"{OPEN}/labels_dev.json",
-          "test": next((p for p in (f"{OPEN}/labels_test.json", f"{OUT}/test_open/labels_test.json") if os.path.exists(p)),
-                       f"{OPEN}/labels_test.json")}
+LABELS = {
+    "dev": f"{OPEN}/labels_dev.json",
+    "test": next(
+        (
+            p
+            for p in (f"{OPEN}/labels_test.json", f"{OUT}/test_open/labels_test.json")
+            if os.path.exists(p)
+        ),
+        f"{OPEN}/labels_test.json",
+    ),
+}
 COST = f"{OUT}/embedders/answers/cost.json"  # params, index size, corpus encoding time (run_test.py --stage cost)
 RERANKER = f"{MODEL}/bge-reranker-large"
 # KG-64 folders in lookup order; the thesis run read the first five and wrote the last one.
-KG_DIRS = [f"{KGD}/{d}" for d in ("extract_subkgs_hard", "extract_subkgs", "extract_subkgs_open", "extract_subkgs_open2",
-                                  "extract_subkgs_open_test", "extract_subkgs_open_bm25s")]
+KG_DIRS = [
+    f"{KGD}/{d}"
+    for d in (
+        "extract_subkgs_hard",
+        "extract_subkgs",
+        "extract_subkgs_open",
+        "extract_subkgs_open2",
+        "extract_subkgs_open_test",
+        "extract_subkgs_open_bm25s",
+    )
+]
 RAGMINI = "rag-datasets/rag-mini-bioasq"
 
+# Helpers
 md5 = lambda s: hashlib.md5(s.encode("utf-8")).hexdigest()
 ws = lambda s: re.sub(r"\s+", " ", s).strip()
 
@@ -65,7 +86,7 @@ def doc_key_from_url(url):
 
 
 def gold_pmids(question):
-    """The PubMed IDs of a question's gold snippets."""
+    """PubMed IDs of a question's gold snippets."""
     ids = set()
     for s in question["snippets"]:
         last = s["document"].rstrip("/").split("/")[-1]
@@ -81,16 +102,18 @@ def keep_passage(text, min_words=5):
 
 
 def load_ragmini():
-    """{pmid: raw passage text} of rag-mini-bioasq (from the Hugging Face cache)."""
+    """{pmid: raw passage text} of rag-mini-bioasq."""
     from datasets import load_dataset
 
-    return {row["id"]: row["passage"] for row in load_dataset(RAGMINI, "text-corpus")["passages"]}
+    return {
+        row["id"]: row["passage"]
+        for row in load_dataset(RAGMINI, "text-corpus")["passages"]
+    }
 
 
-# ------------------------------------------------------------------ open corpus
+# Open Corpus
 def build_corpus(questions, ragmini_rows):
-    """The open corpus from rag-mini rows ([{"id", "passage"}], in dataset order) and the gold snippets of `questions`
-    (dev first, then test). Returns (passages, stats)."""
+    """The open corpus from rag-mini rows ([{"id", "passage"}], in dataset order) and the gold snippets of `questions` Returns (passages, stats)."""
     corpus, by_md5 = [], {}
     for r in ragmini_rows:
         if not keep_passage(r["passage"]):
@@ -100,9 +123,17 @@ def build_corpus(questions, ragmini_rows):
         if h in by_md5:
             continue
         by_md5[h] = len(corpus)
-        corpus.append(dict(id=f"ragmini_{r['id']}", text=t, source="ragmini", pmid=int(r["id"])))
-    stats = dict(ragmini_rows=len(ragmini_rows), ragmini_kept=len(corpus), gold_snippets=0, gold_unique=0, gold_in_ragmini=0,
-                 gold_added=0)
+        corpus.append(
+            dict(id=f"ragmini_{r['id']}", text=t, source="ragmini", pmid=int(r["id"]))
+        )
+    stats = dict(
+        ragmini_rows=len(ragmini_rows),
+        ragmini_kept=len(corpus),
+        gold_snippets=0,
+        gold_unique=0,
+        gold_in_ragmini=0,
+        gold_added=0,
+    )
     gold_hashes = set()
     for q in questions:
         for s in q["snippets"]:
@@ -119,7 +150,14 @@ def build_corpus(questions, ragmini_rows):
                 continue
             by_md5[h] = len(corpus)
             last = s["document"].rstrip("/").split("/")[-1]
-            corpus.append(dict(id=f"gold_{h[:12]}", text=t, source="gold", pmid=int(last) if last.isdigit() else None))
+            corpus.append(
+                dict(
+                    id=f"gold_{h[:12]}",
+                    text=t,
+                    source="gold",
+                    pmid=int(last) if last.isdigit() else None,
+                )
+            )
             stats["gold_added"] += 1
     stats["corpus"] = len(corpus)
     return corpus, stats
@@ -160,7 +198,9 @@ def build_labels(questions, corpus):
                 continue
             hits = set()
             j = big.find(needle)
-            while j != -1:  # the needle has no separator, so a match lies inside one passage
+            while (
+                j != -1
+            ):  # the needle has no separator, so a match lies inside one passage
                 hits.add(bisect.bisect_right(starts, j) - 1)
                 j = big.find(needle, j + 1)
             if len(needle) < 40:
@@ -173,10 +213,22 @@ def build_labels(questions, corpus):
         same = set(cont)
         for pm in gold_pmids(q):
             same.update(pmid_idx.get(pm, []))
-        answers = [a.lower() for g in q["exact_answer"] for a in (g if isinstance(g, list) else [g])]
-        ab = lambda S: sorted(i for i in S if any(a in corpus[i]["text"].lower() for a in answers))
-        labels[str(q["id"])] = {"strict": sorted(strict), "containment": sorted(cont), "same_article": sorted(same),
-                                "strict_ab": ab(strict), "containment_ab": ab(cont), "same_article_ab": ab(same)}
+        answers = [
+            a.lower()
+            for g in q["exact_answer"]
+            for a in (g if isinstance(g, list) else [g])
+        ]
+        ab = lambda S: sorted(
+            i for i in S if any(a in corpus[i]["text"].lower() for a in answers)
+        )
+        labels[str(q["id"])] = {
+            "strict": sorted(strict),
+            "containment": sorted(cont),
+            "same_article": sorted(same),
+            "strict_ab": ab(strict),
+            "containment_ab": ab(cont),
+            "same_article_ab": ab(same),
+        }
     return labels, short
 
 
@@ -185,7 +237,7 @@ def load_labels(split, path=None):
         return json.load(f)["labels"]
 
 
-# ------------------------------------------------------------------ KG-64 store
+# KG-64 lookup
 def node_of(c):
     """(doc_key, chunk_key) of a corpus passage in the pipeline and the KG store."""
     if c["source"] == "ragmini" or c.get("pmid") is None:
@@ -220,7 +272,11 @@ def raw_keys(questions):
 def lookup(c, folder, raw):
     """(record key, triplets) of corpus passage c in one KG folder, or None if it has no extraction record."""
     kg = folder.get(node_of(c)[0])
-    keys = [c["id"]] if c["source"] == "ragmini" else sorted(raw.get(c["id"][5:], ())) + [c["id"][5:]]
+    keys = (
+        [c["id"]]
+        if c["source"] == "ragmini"
+        else sorted(raw.get(c["id"][5:], ())) + [c["id"][5:]]
+    )
     for k in keys:
         if k in kg:
             return k, kg[k]
