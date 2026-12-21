@@ -97,12 +97,26 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000 --max-model-len 8192 \
   set and build the question files from it and the committed ID lists (`data/bioasq/dev_ids.txt`, `test_ids.txt`):
 
   ```bash
-  python code/preprocess/make_splits.py --bioasq /path/to/training13b.json
-  # -> data/bioasq/factoid.json, dev_200.json, test_1400.json
+  python code/preprocess/make_splits.py --bioasq data/bioasq/training13b.json
+  # -> data/bioasq/factoid.json, dev_200.json, test_1400.json (existing files are never overwritten)
   ```
 
   md5 of the files used in the thesis: `factoid.json` baf92349719103ac45ad9a12e08243d6, `dev_200.json`
   ec900b55fc49138a991ddddf78d97beb, `test_1400.json` 28464b74fedb3e5674db31c3e61b7875.
+
+  **Recreating the dev/test split.** The split was drawn once: `dev` = `random.seed(42); random.sample(factoid, 200)`
+  over the 1,600 factoid questions in file order (`dev_ids.txt`, in sample order), `test` = the other 1,400 in file
+  order (`test_ids.txt`). `make_splits.py` uses the committed lists only if they equal this draw byte for byte
+  (md5 `dev_ids.txt` b507c6586fdf66c1f20038cc5623711d, `test_ids.txt` a2135eba45b6cf2d7d9ba1724be7c3f8), and draws
+  them only if neither exists. `--check` repeats the draw and the integrity checks and compares all five files by md5
+  with those on disk and those of the thesis, without writing anything:
+
+  ```bash
+  python code/preprocess/make_splits.py --factoid data/bioasq/factoid.json --check
+  python code/preprocess/make_splits.py --bioasq data/bioasq/training13b.json --check   # also: count per question type
+  ```
+
+  `data/bioasq/training13b*.json` is git-ignored (BioASQ data is not redistributed).
 * **rag-mini-bioasq** is loaded by `datasets` from the Hugging Face hub
   ([`rag-datasets/rag-mini-bioasq`](https://huggingface.co/datasets/rag-datasets/rag-mini-bioasq), `text-corpus`).
 * **Open corpus and labels** (CPU): `python code/preprocess/build_open_corpus.py` → `output/bioasq/open/`.
@@ -169,7 +183,7 @@ code/
   run_test.py            the full open-retrieval test, stage by stage
   util/                  KG expansion, graph filter, response synthesis (from KG²RAG)
   preprocess/
-    make_splits.py       BioASQ question files from the BioASQ 13b training file and the ID lists
+    make_splits.py       factoid filter, dev/test ID lists (seed 42) and question files; --check verifies all five
     build_open_corpus.py open corpus and passage labels
     encode_corpus.py     dense corpus embeddings
     extract_kg64.py      KG-64 triplet extraction (vLLM)
@@ -191,7 +205,8 @@ Done on the CPU:
 * `scripts/chapter5_tables.py --check`: Tables 5.1–5.5, the Figure 5.1 data, the statistics and the metric counts are
   identical, line by line, to the stored thesis tables; `fig5_1_hit10_vs_sacc.py` reproduces the thesis Figure 5.1
   byte for byte.
-* `make_splits.py` rebuilds `factoid.json`, `dev_200.json` and `test_1400.json` byte for byte; `build_open_corpus.py`
+* `make_splits.py --check` recreates the ID lists (seed-42 draw) and `factoid.json`, `dev_200.json` and
+  `test_1400.json` byte for byte (verified from `factoid.json`; from `training13b.json` once it is added); `build_open_corpus.py`
   rebuilds `corpus.jsonl` byte for byte and the dev and test labels identically.
 * The KG store rebuilds the run's pool KG (`open_kg.json`, 32,851 passages) exactly.
 * Seeds: BM25 only reproduces the stored top-10 on all 1,400 test questions; MiniLM + BM25 (bm25s) RRF with
