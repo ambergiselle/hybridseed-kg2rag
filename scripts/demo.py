@@ -80,7 +80,7 @@ def main():
         say(f"  {k:2d}. {cid:24s} RRF {s:.4f}  {short(by_id[cid]['text'])}")
 
     # 2. KG-64 records of the pool passages
-    store = C.KGStore(C.KG_DIRS, C.load_questions("dev") + C.load_questions("test"))
+    store = C.KGStore(C.KG_SOURCES, C.load_questions("dev") + C.load_questions("test"))
     passages = [by_id[c] for c in pool]
     extra = {}
     missing = [c for c in passages if store.find(c) is None]

@@ -53,7 +53,12 @@ LABELS = {
 }
 COST = f"{OUT}/embedders/answers/cost.json"  # params, index size, corpus encoding time (run_test.py --stage cost)
 RERANKER = f"{MODEL}/bge-reranker-large"
-# KG-64 folders in lookup order; the thesis run read the first five and wrote the last one.
+# KG-64 records. kg64.json (tracked in the repository) = the records of the KG_MERGE_DIRS folders (the six KG_DIRS and,
+# last, the 5-question dev dry run's folder) merged by preprocess/merge_kg64.py, {doc_key: {record key: triplets}}, the
+# first folder winning on duplicate keys; kg64_sources.json = {doc_key: {record key: source folder name}}. KGStore
+# reads them by default (KG_SOURCES). The folders (one <doc_key>.json per doc, in lookup order; the thesis run read the
+# first five and wrote the last one) are the fallback when kg64.json is absent. KGStore also takes a mix of folders
+# and merged files, e.g. kg64.json plus a new folder written by run_test.py --stage kg.
 KG_DIRS = [
     f"{KGD}/{d}"
     for d in (
@@ -65,7 +70,33 @@ KG_DIRS = [
         "extract_subkgs_open_bm25s",
     )
 ]
+KG_MERGE_DIRS = KG_DIRS + [f"{KGD}/extract_subkgs_open_bm25s_dev5"]
+_REPO_KG64 = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "bioasq", "kgs", "kg64.json")
+)
+KG64 = next((p for p in (_REPO_KG64, f"{KGD}/kg64.json") if os.path.exists(p)), _REPO_KG64)
+KG_SOURCES = [KG64] if os.path.exists(KG64) else KG_DIRS
+
+
+def sources_path(kg_file):
+    """The provenance file next to a merged KG file: kg64.json -> kg64_sources.json."""
+    return kg_file[: -len(".json")] + "_sources.json"
 RAGMINI = "rag-datasets/rag-mini-bioasq"
+# The Hub revision the thesis corpus was built from, and a local copy of its text-corpus parquet file
+# (byte-identical to data/passages.parquet/part.0.parquet at that revision; 40,221 rows; md5 below).
+RAGMINI_REVISION = "224a87f64a5c3a720b5bc627cf760f543b2f1e79"
+RAGMINI_LOCAL = next(
+    (
+        p
+        for p in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "ragmini_bioasq", "passages.parquet"),
+            f"{ROOT}/data/ragmini_bioasq/passages.parquet",
+        )
+        if os.path.exists(p)
+    ),
+    None,
+)
+RAGMINI_LOCAL_MD5 = "b17d1bc49854d915a035835162e9ea23"
 
 # Helpers
 md5 = lambda s: hashlib.md5(s.encode("utf-8")).hexdigest()
@@ -101,14 +132,25 @@ def keep_passage(text, min_words=5):
     return t != "" and t.lower() != "nan" and len(t.split()) >= min_words
 
 
-def load_ragmini():
-    """{pmid: raw passage text} of rag-mini-bioasq."""
+def ragmini_passages(source="auto"):
+    """rag-mini-bioasq text-corpus rows ({"passage", "id"}, in dataset order) at RAGMINI_REVISION.
+
+    source: "local" = data/ragmini_bioasq/passages.parquet, "hub" = load_dataset(..., revision=RAGMINI_REVISION),
+    "auto" = the local file if it exists, otherwise the Hub."""
     from datasets import load_dataset
 
-    return {
-        row["id"]: row["passage"]
-        for row in load_dataset(RAGMINI, "text-corpus")["passages"]
-    }
+    if source == "auto":
+        source = "local" if RAGMINI_LOCAL else "hub"
+    if source == "local":
+        if not RAGMINI_LOCAL:
+            raise FileNotFoundError("data/ragmini_bioasq/passages.parquet not found")
+        return load_dataset("parquet", data_files=RAGMINI_LOCAL, split="train")
+    return load_dataset(RAGMINI, "text-corpus", revision=RAGMINI_REVISION)["passages"]
+
+
+def load_ragmini():
+    """{pmid: raw passage text} of rag-mini-bioasq."""
+    return {row["id"]: row["passage"] for row in ragmini_passages()}
 
 
 # Open Corpus
@@ -283,21 +325,49 @@ def lookup(c, folder, raw):
     return None
 
 
-class KGStore:
-    """KG-64 triplets of corpus passages from KG folders read in order (all read only)."""
+class KGFile:
+    """A merged KG file ({doc_key: {record key: triplets}}, e.g. kg64.json), loaded once, with its provenance file
+    (kg64_sources.json: the source folder of every record) if present."""
 
-    def __init__(self, dirs=KG_DIRS, questions=()):
-        self.dirs = [d for d in dirs if os.path.isdir(d)]
-        self.folders = [KGFolder(d) for d in self.dirs]
+    def __init__(self, path):
+        with open(path) as f:
+            self.kg = json.load(f)
+        sp = sources_path(path)
+        self.sources = json.load(open(sp)) if os.path.exists(sp) else None
+        self.name = os.path.basename(path)
+
+    def get(self, doc_key):
+        return self.kg.get(doc_key, {})
+
+    def source(self, doc_key, key):
+        """The folder a record came from (the file name if there is no provenance file)."""
+        return self.sources[doc_key][key] if self.sources else self.name
+
+
+class KGStore:
+    """KG-64 triplets of corpus passages from KG sources read in order (all read only): merged .json files
+    (kg64.json) and/or KG folders. Missing sources are skipped."""
+
+    def __init__(self, dirs=None, questions=()):
+        dirs = KG_SOURCES if dirs is None else dirs
+        self.dirs = [d for d in dirs if os.path.isdir(d) or (d.endswith(".json") and os.path.isfile(d))]
+        self.folders = [KGFolder(d) if os.path.isdir(d) else KGFile(d) for d in self.dirs]
         self.raw = raw_keys(questions)
 
-    def find(self, c):
-        """(folder name, triplets) or None."""
+    def status(self, c):
+        """{"src": source folder, "doc_key", "key": record key, "n_trip"} of corpus passage c, or None."""
         for d, fo in zip(self.dirs, self.folders):
             hit = lookup(c, fo, self.raw)
             if hit is not None:
-                return os.path.basename(d), hit[1]
+                doc_key = node_of(c)[0]
+                src = fo.source(doc_key, hit[0]) if isinstance(fo, KGFile) else os.path.basename(d)
+                return dict(src=src, doc_key=doc_key, key=hit[0], n_trip=len(hit[1])), hit[1]
         return None
+
+    def find(self, c):
+        """(source folder name, triplets) or None."""
+        hit = self.status(c)
+        return None if hit is None else (hit[0]["src"], hit[1])
 
     def pool_kg(self, passages, extra=None):
         """{doc_key: {corpus id: triplets}} for the pool passages (the pipeline's KG); `extra` = {corpus id: triplets}

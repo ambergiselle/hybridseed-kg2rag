@@ -15,7 +15,8 @@ stages; scripts/chapter5_tables.py re-scores them.
 
 Inputs: data/bioasq/test_1400.json (+ dev_200.json), the open corpus, labels and corpus embeddings
 (preprocess/build_open_corpus.py, preprocess/encode_corpus.py), model/bge-reranker-large, and the KG-64 folders
---kg_dirs, read in order (default: the thesis run's folders). New KG records go to --new_kg as new files only.
+--kg_dirs, read in order (default: data/bioasq/kgs/kg64.json, the merged thesis folders; the folders themselves if it
+is absent). New KG records go to --new_kg as new files only.
 """
 
 import argparse
@@ -353,7 +354,8 @@ def main():
     p.add_argument("--limit", type=int, default=None, help="first N questions only (smoke tests)")
     p.add_argument("--name", default="test_open_rerun", help="output folder name under output/bioasq/")
     p.add_argument("--out", default=None, help="output folder (overrides --name)")
-    p.add_argument("--kg_dirs", nargs="*", default=C.KG_DIRS, help="KG-64 folders, read in order")
+    p.add_argument("--kg_dirs", nargs="*", default=C.KG_SOURCES,
+                   help="KG-64 sources read in order: merged files (default data/bioasq/kgs/kg64.json) and/or folders")
     p.add_argument("--new_kg", default=None, help="new KG folder for extracted records (default data/bioasq/kgs/<name>)")
     p.add_argument("--reranker", default=C.RERANKER)
     p.add_argument("--llm_api_base", default="http://localhost:8000/v1")

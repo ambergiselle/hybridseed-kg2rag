@@ -2,7 +2,9 @@
 
     cd code && python preprocess/build_open_corpus.py [--out_dir ../output/bioasq/open]
 
-Inputs: data/bioasq/dev_200.json and test_1400.json (preprocess/make_splits.py) and the rag-mini-bioasq corpus
+Inputs: data/bioasq/dev_200.json and test_1400.json (preprocess/make_splits.py) and the rag-mini-bioasq text corpus
+at Hub revision corpus.RAGMINI_REVISION: data/ragmini_bioasq/passages.parquet if present, otherwise the Hub
+(--ragmini local|hub forces one source).
 Outputs:
 
 Writes into --out_dir:
@@ -26,6 +28,8 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--out_dir", default=C.OPEN)
+    p.add_argument("--ragmini", choices=("auto", "local", "hub"), default="auto",
+                   help="rag-mini-bioasq source (auto: the local parquet file if present, else the Hub)")
     a = p.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
     paths = {
@@ -37,10 +41,9 @@ def main():
             sys.exit(f"{v} exists; refusing to overwrite")
 
     # Load inputs
-    from datasets import load_dataset
-
     dev, test = C.load_questions("dev"), C.load_questions("test")
-    rows = load_dataset(C.RAGMINI, "text-corpus")["passages"]
+    rows = C.ragmini_passages(a.ragmini)
+    print(f"rag-mini-bioasq: {len(rows)} rows ({a.ragmini}: {C.RAGMINI_LOCAL if a.ragmini != 'hub' and C.RAGMINI_LOCAL else 'Hub ' + C.RAGMINI_REVISION})")
 
     # Build corpus
     corpus, stats = C.build_corpus(

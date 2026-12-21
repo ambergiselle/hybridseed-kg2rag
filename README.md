@@ -94,7 +94,9 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000 --max-model-len 8192 \
 ## Data
 
 * **BioASQ 13b** (not redistributed). Register at http://participants-area.bioasq.org, download the Task 13b training
-  set and build the question files from it and the committed ID lists (`data/bioasq/dev_ids.txt`, `test_ids.txt`):
+  set and save it as `data/bioasq/training13b.json` (the thesis used the file with md5
+  9c8768e09bdadff81ec7d009e788eb82, 47,434,600 bytes; 5,389 questions: 1,600 factoid, 1,047 list, 1,283 summary,
+  1,459 yesno). Build the question files from it and the committed ID lists (`data/bioasq/dev_ids.txt`, `test_ids.txt`):
 
   ```bash
   python code/preprocess/make_splits.py --bioasq data/bioasq/training13b.json
@@ -116,13 +118,27 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000 --max-model-len 8192 \
   python code/preprocess/make_splits.py --bioasq data/bioasq/training13b.json --check   # also: count per question type
   ```
 
-  `data/bioasq/training13b*.json` is git-ignored (BioASQ data is not redistributed).
-* **rag-mini-bioasq** is loaded by `datasets` from the Hugging Face hub
-  ([`rag-datasets/rag-mini-bioasq`](https://huggingface.co/datasets/rag-datasets/rag-mini-bioasq), `text-corpus`).
+* **rag-mini-bioasq** ([`rag-datasets/rag-mini-bioasq`](https://huggingface.co/datasets/rag-datasets/rag-mini-bioasq),
+  `text-corpus`, CC BY 2.5), Hub revision `224a87f64a5c3a720b5bc627cf760f543b2f1e79`, the one the thesis corpus was
+  built from. An optional local copy goes to `data/ragmini_bioasq/passages.parquet` (not in this repository: the revision's
+  `data/passages.parquet/part.0.parquet`, byte-identical; 40,221 rows, 24,470,604 bytes,
+  md5 b17d1bc49854d915a035835162e9ea23, sha256 = Hub LFS object id
+  93afd23506e6ab65451a43a411fd6481b6378a00fef7983b44cc8c3ddbb37c84). `corpus.py` reads the local file if it exists,
+  otherwise `load_dataset(..., revision=<that hash>)`; `build_open_corpus.py --ragmini local|hub` forces one source.
 * **Open corpus and labels** (CPU): `python code/preprocess/build_open_corpus.py` → `output/bioasq/open/`.
 * **Corpus embeddings** (GPU, about 10 min): `python code/preprocess/encode_corpus.py`.
-* **KG-64**: `code/run_test.py --stage kg` extracts every pool passage that has no record yet into a new folder under
-  `data/bioasq/kgs/` (vLLM running). No script ever overwrites a KG file or an output.
+* **KG-64**: all extracted records are merged into one file (not in this repository), `data/bioasq/kgs/kg64.json` = {doc_key: {record key:
+  triplets}} (10,801,925 bytes, md5 0ca589294ecac8840c82af0ac8b35548; 38,110 doc_keys, 44,608 records of which 546
+  are empty `[]`, i.e. passages without triplets), with its provenance file `kg64_sources.json` = {doc_key: {record key:
+  source folder}} (3,032,804 bytes, md5 ccf4ef27357a969e186f6adeb7200637). `code/preprocess/merge_kg64.py` built both,
+  read only, from the seven KG-64 folders of `corpus.KG_MERGE_DIRS`: the six folders the thesis run read
+  (`corpus.KG_DIRS`) and, last, `extract_subkgs_open_bm25s_dev5` (the 5-question dev dry run). On duplicate keys the
+  first folder wins, as in `KGStore`, and a record under another key (raw vs stripped snippet md5) of a gold passage that
+  an earlier folder already holds is left out (452 records `KGStore` could never read), so every lookup returns what the
+  folders return. `KGStore` reads `kg64.json` by default and falls back to the folders if it is absent;
+  `code/run_test.py --stage kg` extracts every pool passage that has no record yet into a new folder under
+  `data/bioasq/kgs/` (vLLM running), read after `kg64.json` (`--kg_dirs` takes merged files and folders). Neither the
+  merged file nor the folders are tracked. No script ever overwrites a KG file or an output.
 
 ## Reproducing the tables (CPU, no GPU)
 
@@ -175,7 +191,7 @@ existing run). It needs the whole GPU; in the thesis run the 7 answer runs alone
 code/
   retrievers.py          the 7 seed configurations: bm25s, RRF, MD5 tie-break, shared pool, seed scores
   embedders.py           mxbai / MedCPT / MiniLM encoders
-  corpus.py              paths, questions, open corpus, passage labels, KG-64 store (folder lookup)
+  corpus.py              paths, questions, open corpus, passage labels, KG-64 store (kg64.json, or folders)
   pipeline.py            KG2RAG: KG expansion, graph filter, ordering, overflow fallback, reader
   evaluate.py            SAcc, LAcc, ROUGE-2
   scoring.py             tables and statistics of a run
@@ -187,14 +203,16 @@ code/
     build_open_corpus.py open corpus and passage labels
     encode_corpus.py     dense corpus embeddings
     extract_kg64.py      KG-64 triplet extraction (vLLM)
+    merge_kg64.py        merges KG-64 folders into data/bioasq/kgs/kg64.json + kg64_sources.json (folders read only)
   tests/                 unit tests (python -m pytest code/tests -q)
 scripts/
   demo.py                one question through the proposed method
   chapter5_tables.py     Chapter 5 Tables 5.1-5.5 from the stored outputs, --check against the stored copy (CPU)
   fig5_1_hit10_vs_sacc.py  Figure 5.1, Hit@10 vs strict SAcc (CPU)
   fig5_2_cost_vs_sacc.py   Figure 5.2, CPU corpus encoding time vs strict SAcc (CPU)
+  check_kg64.py          kg64.json vs the stored pool KG and the KG folders (CPU)
   run_test.sh            detached driver of the whole test
-data/bioasq/             dev/test question-ID lists (question files and KGs are not tracked)
+data/bioasq/             dev/test question-ID lists (BioASQ files, rag-mini copy and KGs are not tracked)
 output/bioasq/test_open_bm25s/  outputs of the thesis run (not in this repository; see "Reproducing the tables")
 ```
 
@@ -206,9 +224,13 @@ Done on the CPU:
   identical, line by line, to the stored thesis tables; `fig5_1_hit10_vs_sacc.py` reproduces the thesis Figure 5.1
   byte for byte.
 * `make_splits.py --check` recreates the ID lists (seed-42 draw) and `factoid.json`, `dev_200.json` and
-  `test_1400.json` byte for byte (verified from `factoid.json`; from `training13b.json` once it is added); `build_open_corpus.py`
-  rebuilds `corpus.jsonl` byte for byte and the dev and test labels identically.
-* The KG store rebuilds the run's pool KG (`open_kg.json`, 32,851 passages) exactly.
+  `test_1400.json` byte for byte, from `training13b.json` and from `factoid.json`; `build_open_corpus.py`
+  rebuilds `corpus.jsonl` byte for byte (md5 2ba1f34cfd215fd8bef4e980ab196b7e) and the dev and test labels identically,
+  from the local `passages.parquet` and from the Hub at the pinned revision alike.
+* `scripts/check_kg64.py`: reading only `kg64.json` + `kg64_sources.json`, the KG store rebuilds the run's pool KG
+  (`open_kg.json`, 32,851 passages) byte for byte, and over all 46,242 corpus passages it returns the same triplets and
+  source folder as the seven folders. The dev dry run's pool KG (`--run_dir .../dryrun_dev5 --kg_only`, 231 passages):
+  the kg part is byte-identical.
 * Seeds: BM25 only reproduces the stored top-10 on all 1,400 test questions; MiniLM + BM25 (bm25s) RRF with
   CPU-encoded queries reproduces the stored top-10 on 200/200 sampled questions (RRF scores identical on 198; on 2 a
   dense rank deep in the list differs by one through float rounding between CPU and GPU query encoding).
